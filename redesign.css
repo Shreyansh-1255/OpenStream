@@ -207,3 +207,10 @@ html{touch-action:pan-x pan-y}
 #playToast span{flex:1}
 #playToast a{color:var(--gold);font-weight:700;text-decoration:none;white-space:nowrap}
 #playToast button{background:none;border:0;color:var(--muted);font-size:20px;line-height:1;padding:0 2px;cursor:pointer}
+
+/* Discover filters: one line, slide sideways inside the page (the page itself never scrolls sideways) */
+.cat-wrap{max-width:100%;overflow-x:clip}
+.dd-row{overflow-x:auto;overflow-y:hidden;gap:8px;padding:2px 28px 2px 2px;scrollbar-width:none;-webkit-overflow-scrolling:touch;-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}
+.dd-row::-webkit-scrollbar{display:none}
+.dd-row .dd{flex:0 0 auto;max-width:none}
+.dd-row .dd-sel{width:auto;max-width:none;text-overflow:clip}
