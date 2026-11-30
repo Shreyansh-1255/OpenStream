@@ -3,7 +3,7 @@
 // If anything fails it redirects to the plain background, so a preview is never empty.
 const sharp = require('sharp');
 
-const CINEMETA = 'https://v3-cinemeta.strem.io';
+const CATALOG_BASE = 'https://catalog.nuvio.tv'; // Nuvio Catalog addon
 const W = 1200, H = 630;
 
 async function grab(url) {
@@ -19,7 +19,7 @@ module.exports = async (req, res) => {
 
   let m = null;
   try {
-    const r = await fetch(`${CINEMETA}/meta/${type}/${encodeURIComponent(id)}.json`, { signal: AbortSignal.timeout(6000) });
+    const r = await fetch(`${CATALOG_BASE}/meta/${type}/${encodeURIComponent(id)}.json`, { signal: AbortSignal.timeout(6000) });
     m = r.ok ? (await r.json()).meta : null;
   } catch (_) {}
   const bg = m && (m.background || m.poster);
