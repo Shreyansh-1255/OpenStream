@@ -1,6 +1,6 @@
 /* ======================================================================
    OpenStream - single-file build
-   - No Node/Express backend needed. Talks to Cinemeta's public API
+   - No Node/Express backend needed. Talks to the Nuvio Catalog addon (catalog.nuvio.tv) and IMDb search
      directly from the browser.
    - Watchlist is stored in localStorage (server used to write it to
      data/saved.json on disk; a static HTML file can't write to disk,
@@ -9,7 +9,7 @@
      page, opens the in-app streams view (#streams route).
    ====================================================================== */
 
-const CINEMETA = 'https://v3-cinemeta.strem.io';
+const CATALOG_BASE = 'https://catalog.nuvio.tv'; // Nuvio Catalog addon (TMDB): catalogs + title details
 
 // Stream addons are user-configurable (Settings -> gear icon). No addon is bundled.
 const ADDONS_KEY = 'openstream_addons';
@@ -38,9 +38,9 @@ function loadAddons() {
   return [];
 }
 let ADDONS = loadAddons();
-const TORRENT_KEY = 'openstream_torrents';
-let TORRENTS_ON = false; // torrent links are off by default
-try { TORRENTS_ON = localStorage.getItem(TORRENT_KEY) === '1'; } catch (_) {}
+const PLAYABLE_KEY = 'openstream_playable_only';
+let ONLY_PLAYABLE = true; // "Show only playable links" is ON by default
+try { ONLY_PLAYABLE = localStorage.getItem(PLAYABLE_KEY) !== '0'; } catch (_) {}
 function saveAddons() { try { localStorage.setItem(ADDONS_KEY, JSON.stringify(ADDONS)); } catch (_) {} }
 const addonEndpoint = (a, path) => a.base + path + (a.query || '');
 function addonSupports(a, type, id) {
@@ -109,7 +109,7 @@ async function initStreamsView(type, id, name) {
     const yt = (!s.url && s.ytId) ? 'https://www.youtube.com/watch?v=' + encodeURIComponent(s.ytId) : '';
     if (s.url && /^https?:\/\//i.test(s.url)) all.push(s);
     else if (yt) all.push({ ...s, url: yt });
-    else if (isInfoHash(s.infoHash)) { if (TORRENTS_ON) torrents.push(s); else hiddenTorrents++; }
+    else if (isInfoHash(s.infoHash)) { if (!ONLY_PLAYABLE) torrents.push(s); else hiddenTorrents++; }
     else skipped++;
   }));
   // Quality order: 4K -> 1080p -> 720p -> unknown -> 480p and below
@@ -128,6 +128,15 @@ async function initStreamsView(type, id, name) {
     groups.push(s);
     if (k) byKey.set(k, s);
   });
+  // "Show only playable links": drop download-only servers (10Gbps); a card with none left disappears
+  let hiddenDl = 0;
+  if (ONLY_PLAYABLE) {
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const ms = groups[i]._members.filter(m => !isDownloadOnly(serverOf(m).label));
+      if (!ms.length) { hiddenDl++; groups.splice(i, 1); }
+      else if (ms.length !== groups[i]._members.length) groups[i] = { ...ms[0], _members: ms };
+    }
+  }
   const total = groups.length + tors.length;
   const names = [...new Set(active.map(a => a.name))]; // one tab per addon
   const paint = () => {
@@ -152,7 +161,7 @@ async function initStreamsView(type, id, name) {
     if (!total) {
       const msg = failed.length === active.length ? 'None of your addons responded. Check your connection or the addon URLs.'
         : all.length ? 'The addons returned expired links. Try again in a bit.'
-        : hiddenTorrents ? 'No direct streams found.' : 'No streams found.';
+        : (hiddenTorrents || hiddenDl) ? 'No playable links found. Turn off "Show only playable links" in Settings to see more.' : 'No streams found.';
       html = `<div class="state-msg">${msg}</div>`;
     } else if (!g.length) {
       html = '<div class="s-note">No direct streams' + (sel ? ' from ' + esc(sel) : '') + '.</div>';
@@ -640,6 +649,7 @@ function streamButtons(m, label, dlOnly) {
   const copy = (txt) => `<button type="button" class="sb dl" data-url="${esc(m.url)}" onclick="copyLink(this)" aria-label="Copy original link">${ICONS.copy} ${txt}</button>`;
   if (dlOnly) return name + `<div class="s-btns one">${copy('Copy link (download only)')}</div>`;
   if (!IS_IOS && !IS_ANDROID) return name + `<div class="s-btns one">${copy('Copy link')}</div>`;
+  if (ONLY_PLAYABLE) return name + `<div class="s-btns one"><button type="button" class="sb vlc" data-url="${esc(m.url)}" onclick="playExternal(this)">${ICONS.play} ${play}</button></div>`;
   return name + `<div class="s-btns"><button type="button" class="sb vlc" data-url="${esc(m.url)}" onclick="playExternal(this)">${ICONS.play} ${play}</button>${copy('Copy link')}</div>`;
 }
 function serverRow(buttons) {
@@ -686,7 +696,7 @@ function cacheSet(map, key, val, max) {
 }
 
 // Search = IMDb only (its own suggestion endpoint). Tried straight from the browser first; if the browser
-// cannot reach it (CORS / network) the Vercel proxy /api/imdb-search is used instead. No Cinemeta in search.
+// cannot reach it (CORS / network) the Vercel proxy /api/imdb-search is used instead. No other source in search.
 const imdbSearchCache = new Map();
 let imdbDirectOk = true; // turns false after a failed direct call, so later searches go straight to the proxy
 const IMDB_KIND = { movie: 'movie', tvMovie: 'movie', tvSeries: 'series', tvMiniSeries: 'series' };
@@ -728,7 +738,7 @@ async function searchTitles(query, onPartial, signal) {
 }
 
 async function getMeta(type, id) {
-  return cinemetaJson(`/meta/${type}/${encodeURIComponent(id)}.json`);
+  return catalogJson(`/meta/${type}/${encodeURIComponent(id)}.json`);
 }
 
 function esc(s) {
@@ -1005,7 +1015,7 @@ function toggleSave(btn) {
 }
 
 /* ======================================================================
-   DISCOVER (Cinemeta catalogs) + full catalog view
+   DISCOVER (Nuvio catalogs) + full catalog view
    ====================================================================== */
 const railsEl = document.getElementById('rails');
 const browseStateEl = document.getElementById('browseState');
@@ -1034,9 +1044,9 @@ function setTabUrl(tab) {
 tabsEl.addEventListener('click', e => { const b = e.target.closest('button[data-tab]'); if (b) { setTab(b.dataset.tab); setTabUrl(b.dataset.tab); } });
 
 const catCache = new Map();
-function cinemetaJson(path) {
+function catalogJson(path) {
   if (catCache.has(path)) return catCache.get(path);
-  const p = fetch(CINEMETA + path, { signal: AbortSignal.timeout(15000) })
+  const p = fetch(CATALOG_BASE + path, { signal: AbortSignal.timeout(15000) })
     .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
   catCache.set(path, p);
   p.catch(() => catCache.delete(path));
@@ -1049,7 +1059,7 @@ const FALLBACK_CATALOGS = [
 let catalogsPromise = null;
 function getCatalogs() {
   if (!catalogsPromise) {
-    catalogsPromise = cinemetaJson('/manifest.json').then(m => {
+    catalogsPromise = catalogJson('/manifest.json').then(m => {
       const out = (m.catalogs || [])
         .filter(c => c && c.id && (c.type === 'movie' || c.type === 'series'))
         .map(c => {
@@ -1098,6 +1108,11 @@ async function loadDiscover() {
   setStateEl(browseStateEl, 'Loading catalogs...');
   const cats = await getCatalogs();
   setStateEl(browseStateEl, null);
+  const railObserver = 'IntersectionObserver' in window ? new IntersectionObserver(es => es.forEach(e => {
+    if (!e.isIntersecting) return;
+    railObserver.unobserve(e.target);
+    if (e.target._load) { e.target._load(); e.target._load = null; }
+  }), { rootMargin: '700px 0px' }) : null;
   cats.forEach(c => {
     const sec = document.createElement('section');
     sec.className = 'rail-sec';
@@ -1105,12 +1120,14 @@ async function loadDiscover() {
     sec.innerHTML = `<div class="rail-head"><h2>${esc(c.name)} · ${c.type === 'movie' ? 'Movies' : 'Series'}</h2><div class="rail-actions"><span class="rail-nav"><button type="button" data-dir="-1" aria-label="Scroll left">&#8249;</button><button type="button" data-dir="1" aria-label="Scroll right">&#8250;</button></span><a href="#/catalog/${c.type}/${segEnc(c.id)}${c.genreRequired ? '/' + encodeURIComponent(c.genres[0]) : ''}">See all</a></div></div><div class="rail"><div class="state-msg" style="padding:30px 0;width:100%;">Loading...</div></div>`;
     railsEl.appendChild(sec);
     const rail = sec.querySelector('.rail');
-    cinemetaJson(catalogPath(c.type, c.id, c.genreRequired ? c.genres[0] : '')).then(d => {
+    // Nuvio has ~28 catalogs: each rail loads only when it is about to scroll into view
+    const loadRail = () => catalogJson(catalogPath(c.type, c.id, c.genreRequired ? c.genres[0] : '')).then(d => {
       const metas = (d.metas || []).slice(0, 20);
       rail.innerHTML = metas.length ? metas.map(m => posterCard(m, c.type)).join('') : '<div class="state-msg" style="padding:30px 0;width:100%;">Nothing here.</div>';
     }).catch(() => {
       rail.innerHTML = '<div class="state-msg error" style="padding:30px 0;width:100%;">Could not load this catalog. <a href="#" class="retry" style="text-decoration:underline;">Retry</a></div>';
     });
+    if (railObserver) { sec._load = loadRail; railObserver.observe(sec); } else loadRail();
   });
   applyBrowseFilter();
 }
@@ -1185,7 +1202,7 @@ function showPop(card) {
   void pop.offsetWidth;
   pop.style.transition = '';
   requestAnimationFrame(() => { if (popCard === card) pop.classList.add('open'); });
-  cinemetaJson(`/meta/${d.type}/${encodeURIComponent(d.id)}.json`).then(res => {
+  catalogJson(`/meta/${d.type}/${encodeURIComponent(d.id)}.json`).then(res => {
     if (popCard !== card) return;
     const m = res.meta || {};
     const hero = pop.querySelector('.hp-hero');
@@ -1344,7 +1361,7 @@ async function loadMoreCatalog(st) {
   foot.innerHTML = '<div class="state-msg" style="padding:0;">Loading...</div>';
   let ok = false;
   try {
-    const d = await cinemetaJson(catalogPath(st.type, st.id, st.genre, st.skip));
+    const d = await catalogJson(catalogPath(st.type, st.id, st.genre, st.skip));
     if (st !== catState) return;
     const raw = d.metas || [];
     st.skip += raw.length;
@@ -1436,6 +1453,16 @@ function playBtnHtml(meta) {
   return f ? `<button class="play-btn" id="playBtn">${ICONS.play} Play S${f.season} E${f.episode}</button>` : '';
 }
 
+// array, "A, B" string, or Stremio `links` entries of one category -> plain array of names
+function metaList(meta, keys, category) {
+  for (const k of keys) {
+    const v = meta[k];
+    if (Array.isArray(v) && v.length) return v.map(x => (x && x.name) || x).filter(x => typeof x === 'string' && x);
+    if (typeof v === 'string' && v.trim()) return v.split(',').map(x => x.trim()).filter(Boolean);
+  }
+  return Array.isArray(meta.links) ? meta.links.filter(l => l && l.category === category && l.name).map(l => l.name) : [];
+}
+
 function renderTitle(meta) {
   if (!meta) {
     content.innerHTML = `<div class="state-msg error" style="padding-top:120px;">Title not found.</div>`;
@@ -1443,10 +1470,10 @@ function renderTitle(meta) {
   }
   const heroRaw = meta.background || meta.poster || '';
   const hero = /^https?:\/\//i.test(heroRaw) ? heroRaw.replace(/[\\'"()\s]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')) : '';
-  const genres = meta.genre || meta.genres || [];
-  const cast = (meta.cast || []).slice(0, 6).join(', ');
-  const director = (meta.director || []).join(', ');
-  const writer = (meta.writer || []).join(', ');
+  const genres = metaList(meta, ['genre', 'genres'], 'Genres');
+  const cast = metaList(meta, ['cast'], 'Cast').slice(0, 6).join(', ');
+  const director = metaList(meta, ['director', 'directors'], 'Directors').join(', ');
+  const writer = metaList(meta, ['writer', 'writers'], 'Writers').join(', ');
 
   content.innerHTML = `
     <div class="detail-body">
@@ -1731,204 +1758,10 @@ function openSettings() {
   addonInput.value = '';
   setStatus('');
   updateInstallBox();
-  syncTorrentSwitch();
+  syncPlayableSwitch();
   setOverlay.classList.add('open');
   document.body.classList.add('lock');
 }
 function closeSettings() { setOverlay.classList.remove('open'); document.body.classList.remove('lock'); }
 document.getElementById('addonClose').addEventListener('click', closeSettings);
-setOverlay.addEventListener('click', e => { if (e.target === setOverlay) closeSettings(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSettings(); });
-function refreshStreams() { if (parseRoute().page === 'streams') router(); }
-addonListEl.addEventListener('click', e => {
-  if (e.target.closest('.addon-remove')) { confirmRemove = +e.target.closest('.addon-remove').dataset.i; renderAddonList(); return; }
-  if (e.target.closest('.addon-cancel')) { confirmRemove = -1; renderAddonList(); return; }
-  if (e.target.closest('.addon-confirm')) {
-    if (confirmRemove < 0 || confirmRemove >= ADDONS.length) return;
-    const gone = ADDONS.splice(confirmRemove, 1)[0];
-    confirmRemove = -1;
-    saveAddons();
-    renderAddonList();
-    setStatus(`Removed ${gone.name}.`, 'ok');
-    refreshStreams();
-  }
-});
-
-// An https:// page cannot call plain http:// servers (browsers block it), except localhost.
-function mixedContentBlocked(url, proto = location.protocol) {
-  return proto === 'https:' && /^http:\/\//i.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])([:/]|$)/i.test(url);
-}
-class AddonError extends Error {}
-async function addAddon() {
-  if (!addonInput.value.trim()) { setStatus('Paste an addon URL first.', 'err'); return; }
-  const p = parseAddonUrl(addonInput.value);
-  if (!p) { setStatus('Enter a valid http(s):// or stremio:// URL.', 'err'); return; }
-  if (ADDONS.some(a => a.base === p.base && (a.query || '') === p.query)) { setStatus('This addon is already added.', 'err'); return; }
-  if (mixedContentBlocked(p.base)) { setStatus('This page runs on https, so the browser blocks http:// addon URLs. Use the https:// version of the addon URL.', 'err'); return; }
-  setStatus('Checking addon...');
-  addonAddBtn.disabled = true;
-  try {
-    const r = await fetch(p.base + '/manifest.json' + p.query, { cache: 'no-store', signal: AbortSignal.timeout(10000) });
-    if (!r.ok) throw new AddonError(`The addon server returned HTTP ${r.status}.`);
-    let m;
-    try { m = await r.json(); } catch (_) { throw new AddonError('That URL did not return a valid addon manifest.'); }
-    const res = (Array.isArray(m.resources) ? m.resources : []).find(x => (typeof x === 'string' ? x : x && x.name) === 'stream');
-    if (!res) throw new AddonError('This addon does not provide streams.');
-    const types = (res && res.types) || m.types;
-    const idPrefixes = (res && res.idPrefixes) || m.idPrefixes;
-    if (Array.isArray(types) && !types.some(x => x === 'movie' || x === 'series')) throw new AddonError('This addon does not support movies or series.');
-    const name = String(m.name || hostOf(p.base)).slice(0, 60);
-    ADDONS.push({ name, base: p.base, query: p.query, types: Array.isArray(types) ? types : null, idPrefixes: Array.isArray(idPrefixes) ? idPrefixes : null });
-    saveAddons();
-    renderAddonList();
-    addonInput.value = '';
-    setStatus('Added: ' + name, 'ok');
-    refreshStreams();
-  } catch (e) {
-    setStatus(e instanceof AddonError ? e.message
-      : e && e.name === 'TimeoutError' ? 'The addon took too long to respond.'
-      : e instanceof TypeError ? 'Could not reach the addon. Check your connection, or the server may block requests from browsers (CORS).'
-      : 'Something went wrong while checking the addon.', 'err');
-  } finally { addonAddBtn.disabled = false; }
-}
-addonAddBtn.addEventListener('click', addAddon);
-addonInput.addEventListener('keydown', e => { if (e.key === 'Enter') addAddon(); });
-
-const torrentSwitch = document.getElementById('torrentSwitch');
-function syncTorrentSwitch() { torrentSwitch.setAttribute('aria-checked', TORRENTS_ON ? 'true' : 'false'); }
-torrentSwitch.addEventListener('click', () => {
-  TORRENTS_ON = !TORRENTS_ON;
-  try { localStorage.setItem(TORRENT_KEY, TORRENTS_ON ? '1' : '0'); } catch (_) {}
-  syncTorrentSwitch();
-  setStatus(TORRENTS_ON ? 'Magnet links enabled.' : 'Magnet links disabled.', 'ok');
-  refreshStreams();
-});
-syncTorrentSwitch();
-
-const installBox = document.getElementById('installBox');
-const installBtn = document.getElementById('installBtn');
-const installHint = document.getElementById('installHint');
-const dbFile = document.getElementById('dbFile');
-// keep only known fields of an imported addon and re-validate its URL
-function sanitizeAddon(a) {
-  if (!a || typeof a.base !== 'string') return null;
-  const p = parseAddonUrl(a.base + (typeof a.query === 'string' ? a.query : ''));
-  if (!p) return null;
-  const arr = v => Array.isArray(v) ? v.filter(x => typeof x === 'string').slice(0, 20) : null;
-  const name = (typeof a.name === 'string' && a.name.trim()) ? a.name.trim() : hostOf(p.base);
-  return { name: name.slice(0, 60), base: p.base, query: p.query, types: arr(a.types), idPrefixes: arr(a.idPrefixes) };
-}
-const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
-document.getElementById('dbExport').addEventListener('click', () => {
-  const list = readSaved();
-  if (!ADDONS.length && !list.length) { setStatus('Nothing to export yet. Add an addon or save a title first.', 'err'); return; }
-  const blob = new Blob([JSON.stringify({ app: 'openstream', version: 2, exportedAt: new Date().toISOString(), addons: ADDONS, watchlist: list }, null, 2)], { type: 'application/json' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `openstream-database-${new Date().toISOString().slice(0, 10)}.json`;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-  setStatus(`Exported ${plural(ADDONS.length, 'addon')} and ${plural(list.length, 'title')}.`, 'ok');
-});
-document.getElementById('dbImport').addEventListener('click', () => dbFile.click());
-dbFile.addEventListener('change', async () => {
-  const f = dbFile.files[0];
-  dbFile.value = '';
-  if (!f) return;
-  if (f.size > 2e6) { setStatus('That file is too large to be a database backup.', 'err'); return; }
-  try {
-    const data = JSON.parse(await f.text());
-    const wl = Array.isArray(data) ? data : (data && data.watchlist); // old watchlist-only backups still work
-    const ad = (data && !Array.isArray(data)) ? data.addons : undefined;
-    if (!Array.isArray(wl) && !Array.isArray(ad)) throw new Error('bad format');
-    let addedA = 0, addedW = 0, dup = 0, bad = 0;
-    // addons
-    const haveA = new Set(ADDONS.map(a => a.base + (a.query || '')));
-    (Array.isArray(ad) ? ad : []).forEach(x => {
-      const a = sanitizeAddon(x);
-      if (!a) { bad++; return; }
-      const k = a.base + a.query;
-      if (haveA.has(k)) { dup++; return; }
-      haveA.add(k);
-      ADDONS.push(a);
-      addedA++;
-    });
-    if (addedA) { saveAddons(); renderAddonList(); refreshStreams(); }
-    // watchlist
-    const str = v => (typeof v === 'string' || typeof v === 'number') ? String(v).slice(0, 500) : '';
-    const have = readSaved();
-    const keys = new Set(have.map(s => s.type + ':' + s.id));
-    (Array.isArray(wl) ? wl : []).forEach(x => {
-      if (!x || typeof x.id !== 'string' || !/^[\w:.-]+$/.test(x.id) || (x.type !== 'movie' && x.type !== 'series')) { bad++; return; }
-      if (keys.has(x.type + ':' + x.id)) { dup++; return; }
-      keys.add(x.type + ':' + x.id);
-      have.push({ id: x.id, type: x.type, name: str(x.name), poster: /^https?:\/\//i.test(x.poster || '') ? str(x.poster) : '', year: str(x.year), rating: str(x.rating), savedAt: str(x.savedAt) || new Date().toISOString() });
-      addedW++;
-    });
-    if (addedW) {
-      if (!writeSaved(have)) { setStatus('Could not save the watchlist: browser storage is full or blocked.', 'err'); return; }
-      loadSaved();
-    }
-    setStatus(`Imported ${plural(addedA, 'addon')} and ${plural(addedW, 'title')}` + (dup ? `, ${dup} already here` : '') + (bad ? `, ${bad} invalid skipped` : '') + '.', (addedA || addedW) ? 'ok' : '');
-  } catch (_) { setStatus('That file is not a valid OpenStream database backup.', 'err'); }
-});
-
-/* ---------- Install as app (PWA) ---------- */
-let deferredInstall = null;
-const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
-window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; });
-window.addEventListener('appinstalled', () => { deferredInstall = null; updateInstallBox(); });
-function updateInstallBox() {
-  installBox.style.display = isStandalone() ? 'none' : '';
-  installBtn.style.display = deferredInstall ? '' : 'none';
-  installHint.textContent = deferredInstall ? '' : (IS_IOS ? 'To install: tap Share, then "Add to Home Screen".' : 'To install: open your browser menu, then choose "Install app" or "Add to Home screen".');
-}
-installBtn.addEventListener('click', async () => {
-  if (!deferredInstall) return;
-  deferredInstall.prompt();
-  try { await deferredInstall.userChoice; } catch (_) {}
-  deferredInstall = null;
-  updateInstallBox();
-});
-function drawIcon(size) {
-  const c = document.createElement('canvas');
-  c.width = c.height = size;
-  const x = c.getContext('2d');
-  x.fillStyle = '#100e0c'; x.fillRect(0, 0, size, size);
-  const pad = size * 0.2;
-  x.translate(pad, pad); x.scale((size - 2 * pad) / 24, (size - 2 * pad) / 24);
-  x.strokeStyle = '#cda24e'; x.lineWidth = 2; x.lineCap = 'round'; x.lineJoin = 'round';
-  x.stroke(new Path2D('M3 3h18v18H3z'));
-  x.stroke(new Path2D('M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4'));
-  return c.toDataURL('image/png');
-}
-function setupPwa() {
-  if (!/^https?:$/.test(location.protocol)) return;
-  try {
-    const i192 = drawIcon(192), i512 = drawIcon(512);
-    const link = (rel, href) => { const l = document.createElement('link'); l.rel = rel; l.href = href; document.head.appendChild(l); };
-    link('icon', i192);
-    link('apple-touch-icon', i192);
-    const manifest = { name: 'OpenStream', short_name: 'OpenStream', start_url: location.origin + '/', scope: location.origin + '/', display: 'standalone', background_color: '#100e0c', theme_color: '#100e0c',
-      icons: [{ src: i192, sizes: '192x192', type: 'image/png', purpose: 'any maskable' }, { src: i512, sizes: '512x512', type: 'image/png', purpose: 'any maskable' }] };
-    link('manifest', URL.createObjectURL(new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' })));
-  } catch (_) {}
-}
-setupPwa();
-
-// Hide broken poster images instead of showing the browser's broken-image icon
-document.addEventListener('error', e => {
-  const i = e.target;
-  if (!i || i.tagName !== 'IMG') return;
-  const fb = i.dataset.fb;
-  if (fb) { delete i.dataset.fb; i.src = fb; return; } // fall back to the original poster size
-  const wrap = i.parentElement;
-  if (wrap && wrap.matches('.p-img, .list-thumb')) { i.remove(); wrap.insertAdjacentHTML('afterbegin', NO_POSTER); return; } // poster failed to load
-  i.style.visibility = 'hidden';
-}, true);
-
-loadSaved();
-router();
-onNav.k = location.pathname + location.search + location.hash;
-// the old local title index is gone: free the space it used on this device
-try { indexedDB.deleteDatabase('openstream_local'); } catch (_) {}
+setOverlay.addEventListener('click', e => { if (e.target =
