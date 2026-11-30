@@ -224,3 +224,7 @@ html{touch-action:pan-x pan-y}
 .cast-pic img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%}
 .cast-item b{display:block;font-size:12px;font-weight:600;line-height:1.25;color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .cast-item small{display:block;margin-top:2px;font-size:11px;line-height:1.25;color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+
+/* Share button: same pill as Back, on the right of the same row */
+.back-btn.share-btn{left:auto;right:max(14px,calc((100vw - var(--bw,var(--maxw)))/2 + 14px));padding:0 14px 0 12px}
+.back-btn.share-btn.ok{color:var(--gold)}
