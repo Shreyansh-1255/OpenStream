@@ -1,10 +1,10 @@
-// Serves index.html for /t/<type>/<id> with Open Graph tags filled from Cinemeta,
+// Serves index.html for /t/<type>/<id> with Open Graph tags filled from the Nuvio catalog,
 // so WhatsApp / Telegram / Discord show title + description + 16:9 background.
 // The browser still gets the normal app; script.js reads the id from the URL.
 const fs = require('fs');
 const path = require('path');
 
-const CINEMETA = 'https://v3-cinemeta.strem.io';
+const CATALOG_BASE = 'https://catalog.nuvio.tv'; // Nuvio Catalog addon
 const esc = s => String(s == null ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -27,11 +27,11 @@ module.exports = async (req, res) => {
   const type = String(req.query.type || '');
   const id = String(req.query.id || '');
   let html = await loadShell(req);
-  let injected = false; // true only when the Open Graph tags were really filled from Cinemeta
+  let injected = false; // true only when the Open Graph tags were really filled from the Nuvio catalog
 
   if ((type === 'movie' || type === 'series') && /^[\w:.\-%]+$/.test(id)) {
     try {
-      const r = await fetch(`${CINEMETA}/meta/${type}/${encodeURIComponent(id)}.json`, { signal: AbortSignal.timeout(6000) });
+      const r = await fetch(`${CATALOG_BASE}/meta/${type}/${encodeURIComponent(id)}.json`, { signal: AbortSignal.timeout(6000) });
       const m = r.ok ? (await r.json()).meta : null;
       if (m && m.name) {
         const host = req.headers['x-forwarded-host'] || req.headers.host;
@@ -65,11 +65,11 @@ module.exports = async (req, res) => {
                    .replace('</head>', () => headTags);
         injected = true;
       }
-    } catch (_) { /* Cinemeta down: fall through to the plain app */ }
+    } catch (_) { /* Catalog down: fall through to the plain app */ }
   }
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  // Cinemeta failed / bad link: the plain page is only cached briefly so the real preview can appear on the next try
+  // Catalog failed / bad link: the plain page is only cached briefly so the real preview can appear on the next try
   res.setHeader('Cache-Control', injected
     ? 'public, s-maxage=86400, stale-while-revalidate=604800'
     : 'public, s-maxage=60, stale-while-revalidate=300');
