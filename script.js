@@ -1117,7 +1117,7 @@ async function loadDiscover() {
     const sec = document.createElement('section');
     sec.className = 'rail-sec';
     sec.dataset.type = c.type;
-    sec.innerHTML = `<div class="rail-head"><h2>${esc(c.name)} · ${c.type === 'movie' ? 'Movies' : 'Series'}</h2><div class="rail-actions"><span class="rail-nav"><button type="button" data-dir="-1" aria-label="Scroll left">&#8249;</button><button type="button" data-dir="1" aria-label="Scroll right">&#8250;</button></span><a href="#/catalog/${c.type}/${segEnc(c.id)}${c.genreRequired ? '/' + encodeURIComponent(c.genres[0]) : ''}">See all</a></div></div><div class="rail"><div class="state-msg" style="padding:30px 0;width:100%;">Loading...</div></div>`;
+    sec.innerHTML = `<div class="rail-head"><h2>${esc(c.name)}</h2><div class="rail-actions"><span class="rail-nav"><button type="button" data-dir="-1" aria-label="Scroll left">&#8249;</button><button type="button" data-dir="1" aria-label="Scroll right">&#8250;</button></span><a href="#/catalog/${c.type}/${segEnc(c.id)}${c.genreRequired ? '/' + encodeURIComponent(c.genres[0]) : ''}">See all</a></div></div><div class="rail"><div class="state-msg" style="padding:30px 0;width:100%;">Loading...</div></div>`;
     railsEl.appendChild(sec);
     const rail = sec.querySelector('.rail');
     // Nuvio has ~28 catalogs: each rail loads only when it is about to scroll into view
@@ -1461,7 +1461,8 @@ function metaList(meta, keys, category) {
     if (Array.isArray(v) && v.length) return v.map(x => (x && x.name) || x).filter(x => typeof x === 'string' && x);
     if (typeof v === 'string' && v.trim()) return v.split(',').map(x => x.trim()).filter(Boolean);
   }
-  return Array.isArray(meta.links) ? meta.links.filter(l => l && l.category === category && l.name).map(l => l.name) : [];
+  const cats = { Genres: ['genre', 'genres'], Cast: ['cast', 'actor'], Directors: ['director', 'directors'], Writers: ['writer', 'writers'] }[category] || [];
+  return Array.isArray(meta.links) ? meta.links.filter(l => l && l.name && cats.includes(String(l.category).toLowerCase())).map(l => l.name) : [];
 }
 
 // cast with photos: Stremio `app_extras.cast` or a `cast` array of objects ({name, character, photo})
@@ -1472,12 +1473,13 @@ function castPeople(meta) {
     if (!x || typeof x !== 'object' || !x.name) return null;
     let photo = x.photo || x.image || x.profile_path || '';
     if (photo && photo[0] === '/') photo = 'https://image.tmdb.org/t/p/w185' + photo;
+    photo = photo.replace('image.tmdb.org/t/p/w500/', 'image.tmdb.org/t/p/w185/');
     return { name: String(x.name), role: x.character || x.role || '', photo: /^https?:\/\//i.test(photo) ? photo : '' };
   }).filter(Boolean).slice(0, 15);
 }
 function castRowHtml(people) {
   if (!people.some(p => p.photo)) return '';
-  return `<div class="cast-row" aria-label="Cast">${people.map(p => `<div class="cast-item"><span class="cast-pic" data-i="${esc(p.name.trim().charAt(0).toUpperCase())}">${p.photo ? `<img src="${esc(p.photo)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}</span><b>${esc(p.name)}</b>${p.role ? `<small>${esc(p.role)}</small>` : ''}</div>`).join('')}</div>`;
+  return `<div class="cast-row" aria-label="Cast" style="display:flex;gap:14px;overflow-x:auto;max-width:100%">${people.map(p => `<div class="cast-item" style="flex:0 0 auto;width:76px"><span class="cast-pic" data-i="${esc(p.name.trim().charAt(0).toUpperCase())}" style="position:relative;display:flex;align-items:center;justify-content:center;width:68px;height:68px;border-radius:50%;overflow:hidden">${p.photo ? `<img src="${esc(p.photo)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()" style="position:absolute;left:0;top:0;width:100%;height:100%;object-fit:cover;border-radius:50%">` : ''}</span><b>${esc(p.name)}</b>${p.role ? `<small>${esc(p.role)}</small>` : ''}</div>`).join('')}</div>`;
 }
 
 function renderTitle(meta) {
