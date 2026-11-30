@@ -695,8 +695,8 @@ function cacheSet(map, key, val, max) {
   if (map.size > max) map.delete(map.keys().next().value);
 }
 
-// Search = IMDb only (its own suggestion endpoint). Tried straight from the browser first; if the browser
-// cannot reach it (CORS / network) the Vercel proxy /api/imdb-search is used instead. No other source in search.
+// Search = IMDb first (its own suggestion endpoint). Tried straight from the browser first; if the browser
+// cannot reach it (CORS / network) the Vercel proxy /api/imdb-search is used instead. Nuvio results follow below.
 const imdbSearchCache = new Map();
 let imdbDirectOk = true; // turns false after a failed direct call, so later searches go straight to the proxy
 const IMDB_KIND = { movie: 'movie', tvMovie: 'movie', tvSeries: 'series', tvMiniSeries: 'series' };
@@ -731,10 +731,51 @@ async function imdbSearch(query) {
   return items;
 }
 
-async function searchTitles(query, onPartial, signal) {
-  const items = await imdbSearch(query);
-  if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
+// Nuvio catalog search: the same kind of titles, used (a) below the IMDb rows and (b) alone when IMDb fails
+const nuvioSearchCache = new Map();
+const NUVIO_SEARCH = [['movie', 'popular-movies'], ['series', 'popular-series']];
+async function nuvioSearch(query) {
+  const q = query.trim();
+  const key = q.toLowerCase();
+  if (key.length < 2) return [];
+  const hit = nuvioSearchCache.get(key);
+  if (hit) return hit;
+  const parts = await Promise.all(NUVIO_SEARCH.map(([type, id]) =>
+    catalogJson(`/catalog/${type}/${id}/search=${encodeURIComponent(q)}.json`)
+      .then(d => (d.metas || []).map(m => ({ ...m, mediaType: m.type || type })))
+      .catch(() => null)));
+  if (parts.every(p => p === null)) throw new Error('nuvio search failed');
+  const lists = parts.map(p => p || []), items = [];
+  for (let i = 0; i < Math.max(...lists.map(l => l.length)); i++) lists.forEach(l => { if (l[i]) items.push(l[i]); }); // movie, series, movie, series ...
+  cacheSet(nuvioSearchCache, key, items, 60);
   return items;
+}
+// IMDb rows first (they also borrow Nuvio's rating / poster); Nuvio rows follow, minus duplicates
+function mergeSearch(imdb, nuvio) {
+  const norm = m => (m.mediaType || '') + '|' + String(m.name || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() + '|' + String(m.releaseInfo || '').slice(0, 4);
+  const byId = new Map(nuvio.map(m => [m.id, m]));
+  const seen = new Set(), out = [];
+  imdb.forEach(m => {
+    const n = byId.get(m.id);
+    const item = n ? { ...m, imdbRating: n.imdbRating || '', poster: m.poster || n.poster || '' } : m;
+    out.push(item); seen.add('id|' + m.id); seen.add(norm(item));
+  });
+  nuvio.forEach(m => {
+    if (seen.has('id|' + m.id) || seen.has(norm(m))) return;
+    seen.add('id|' + m.id); seen.add(norm(m)); out.push(m);
+  });
+  return out.slice(0, 30);
+}
+async function searchTitles(query, onPartial, signal) {
+  const nuvioP = nuvioSearch(query).then(r => ({ ok: true, r }), () => ({ ok: false, r: [] })); // starts at once, in parallel
+  let imdb = [], imdbFailed = false;
+  try { imdb = await imdbSearch(query); } catch (_) { imdbFailed = true; }
+  if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
+  if (imdb.length && onPartial) onPartial(imdb); // IMDb rows appear at once, Nuvio rows join below
+  const nuvio = await nuvioP;
+  if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
+  if (imdbFailed && !nuvio.ok) throw new Error('search failed'); // both sources down -> "Search failed"
+  return mergeSearch(imdb, nuvio.r);
 }
 
 async function getMeta(type, id) {
@@ -1416,10 +1457,23 @@ let currentId = null;
 
 document.getElementById('backBtn').addEventListener('click', goBack);
 
+// Share (detail page, right side of the Back row): system share sheet, or copy the link when there is none
+const shareBtn = document.getElementById('shareBtn');
+let shareTitle = '';
+shareBtn.addEventListener('click', async () => {
+  if (shareBtn.dataset.busy) return;
+  if (navigator.share) {
+    try { await navigator.share({ title: shareTitle, text: shareTitle + ' on OpenStream', url: shareBtn.dataset.url }); return; }
+    catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  copyLink(shareBtn);
+});
+
 let titleToken = 0;
 async function initTitleView(type, id) {
   currentType = type;
   currentId = id;
+  shareBtn.style.display = 'none';
   if (!type || !id || !isType(type)) {
     content.innerHTML = `<div class="state-msg" style="padding-top:120px;">Missing title reference.</div>`;
     return;
@@ -1494,6 +1548,12 @@ function castRowHtml(people) {
 }
 
 function renderTitle(meta) {
+  if (meta) { // share link = the page that carries the preview image (/t/<type>/<id>)
+    const sid = /^tt\d+$/.test(meta.imdb_id || '') ? meta.imdb_id : currentId;
+    shareTitle = meta.name || 'OpenStream';
+    shareBtn.dataset.url = `${location.origin}/t/${currentType}/${sid}`;
+    shareBtn.style.display = '';
+  }
   if (!meta) {
     content.innerHTML = `<div class="state-msg error" style="padding-top:120px;">Title not found.</div>`;
     return;
