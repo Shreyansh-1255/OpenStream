@@ -1331,16 +1331,15 @@ async function initCatalogView(type, id, genre) {
   const typeCats = cats.filter(x => x.type === type);
   const found = typeCats.find(x => x.id === id);
   const c = found || { type, id, name: id, genres: [] };
-  const catsFor = found ? typeCats : [c, ...typeCats];
+  const catsFor = found ? cats : [c, ...cats];
   if (c.genreRequired && !genre && c.genres.length) genre = c.genres[0];
   const st = { type, id, genre: genre || '', skip: 0, seen: new Set(), done: false, loading: false };
   catState = st;
   const opt = (v, l, on) => `<option value="${esc(v)}"${on ? ' selected' : ''}>${esc(l)}</option>`;
   const dd = (k, label, opts, dis) => `<label class="dd"><select class="dd-sel" data-k="${k}" aria-label="${label}"${dis ? ' disabled' : ''}>${opts}</select></label>`;
-  const typeDd = dd('type', 'Type', opt('movie', 'Movies', type === 'movie') + opt('series', 'Series', type === 'series'));
-  const catDd = dd('id', 'Catalog', catsFor.map(x => opt(x.id, x.name, x.id === id)).join(''));
+  const catDd = dd('id', 'Catalog', catsFor.map(x => opt(x.type + '|' + x.id, x.name, x.type === type && x.id === id)).join(''));
   const genreDd = dd('genre', c.genreRequired ? 'Year' : 'Genre', (c.genreRequired ? '' : opt('', 'All Genres', !genre)) + c.genres.map(g => opt(g, g, g === genre)).join(''), !c.genres.length);
-  box.innerHTML = `<div class="s-head">Discover</div><div class="dd-row">${typeDd}${catDd}${genreDd}</div><div class="p-grid" id="catGrid"></div><div id="catFoot"></div>`;
+  box.innerHTML = `<div class="s-head">Discover</div><div class="dd-row">${catDd}${genreDd}</div><div class="p-grid" id="catGrid"></div><div id="catFoot"></div>`;
   const snap = catSnaps.get(catKey(st));
   if (snap) { // coming back: restore the list and scroll position instead of starting over
     document.getElementById('catGrid').innerHTML = snap.html;
@@ -1391,8 +1390,10 @@ document.getElementById('catalogContent').addEventListener('change', e => {
       const list = catUiCats.filter(x => x.type === type);
       id = (list.find(x => x.id === 'top') || list[0] || { id: 'top' }).id;
     }
-  } else if (sel.dataset.k === 'id') id = sel.value;
-  else genre = sel.value;
+  } else if (sel.dataset.k === 'id') {
+    const i = sel.value.indexOf('|'); // value = type|id, so picking a catalog also switches movie/series
+    type = sel.value.slice(0, i); id = sel.value.slice(i + 1);
+  } else genre = sel.value;
   const cur = catUiCats.find(x => x.type === type && x.id === id);
   if (cur && cur.genreRequired) { if (!cur.genres.includes(genre)) genre = cur.genres[0] || ''; }
   else if (genre && !(cur && cur.genres.includes(genre))) genre = '';
@@ -1463,6 +1464,22 @@ function metaList(meta, keys, category) {
   return Array.isArray(meta.links) ? meta.links.filter(l => l && l.category === category && l.name).map(l => l.name) : [];
 }
 
+// cast with photos: Stremio `app_extras.cast` or a `cast` array of objects ({name, character, photo})
+function castPeople(meta) {
+  const raw = (meta.app_extras && meta.app_extras.cast) || (Array.isArray(meta.cast) && meta.cast.some(x => x && typeof x === 'object') ? meta.cast : null);
+  if (!Array.isArray(raw)) return [];
+  return raw.map(x => {
+    if (!x || typeof x !== 'object' || !x.name) return null;
+    let photo = x.photo || x.image || x.profile_path || '';
+    if (photo && photo[0] === '/') photo = 'https://image.tmdb.org/t/p/w185' + photo;
+    return { name: String(x.name), role: x.character || x.role || '', photo: /^https?:\/\//i.test(photo) ? photo : '' };
+  }).filter(Boolean).slice(0, 15);
+}
+function castRowHtml(people) {
+  if (!people.some(p => p.photo)) return '';
+  return `<div class="cast-row" aria-label="Cast">${people.map(p => `<div class="cast-item"><span class="cast-pic" data-i="${esc(p.name.trim().charAt(0).toUpperCase())}">${p.photo ? `<img src="${esc(p.photo)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}</span><b>${esc(p.name)}</b>${p.role ? `<small>${esc(p.role)}</small>` : ''}</div>`).join('')}</div>`;
+}
+
 function renderTitle(meta) {
   if (!meta) {
     content.innerHTML = `<div class="state-msg error" style="padding-top:120px;">Title not found.</div>`;
@@ -1472,6 +1489,7 @@ function renderTitle(meta) {
   const hero = /^https?:\/\//i.test(heroRaw) ? heroRaw.replace(/[\\'"()\s]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')) : '';
   const genres = metaList(meta, ['genre', 'genres'], 'Genres');
   const cast = metaList(meta, ['cast'], 'Cast').slice(0, 6).join(', ');
+  const castRow = castRowHtml(castPeople(meta));
   const director = metaList(meta, ['director', 'directors'], 'Directors').join(', ');
   const writer = metaList(meta, ['writer', 'writers'], 'Writers').join(', ');
 
@@ -1493,9 +1511,10 @@ function renderTitle(meta) {
       ${playBtnHtml(meta)}
       <button class="watchlist-btn ${titleSaved ? 'saved' : ''}" id="saveBtn">${ICONS.bookmark} ${titleSaved ? 'Remove from Watchlist' : 'Add to Watchlist'}</button>
 
+      ${castRow}
       ${director ? `<div class="fact-row"><b>Director</b><span>${esc(director)}</span></div>` : ''}
       ${writer ? `<div class="fact-row"><b>Writer</b><span>${esc(writer)}</span></div>` : ''}
-      ${cast ? `<div class="fact-row"><b>Cast</b><span>${esc(cast)}</span></div>` : ''}
+      ${cast && !castRow ? `<div class="fact-row"><b>Cast</b><span>${esc(cast)}</span></div>` : ''}
 
       ${renderEpisodes(meta)}
     </div>
