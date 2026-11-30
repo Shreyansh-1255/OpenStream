@@ -1465,17 +1465,28 @@ function metaList(meta, keys, category) {
   return Array.isArray(meta.links) ? meta.links.filter(l => l && l.name && cats.includes(String(l.category).toLowerCase())).map(l => l.name) : [];
 }
 
-// cast with photos: Stremio `app_extras.cast` or a `cast` array of objects ({name, character, photo})
+// people row: directors first, then cast. Photos come from Stremio `app_extras` ({name, character, photo});
+// a person without a photo gets a round avatar with the first letter of the name.
 function castPeople(meta) {
-  const raw = (meta.app_extras && meta.app_extras.cast) || (Array.isArray(meta.cast) && meta.cast.some(x => x && typeof x === 'object') ? meta.cast : null);
-  if (!Array.isArray(raw)) return [];
-  return raw.map(x => {
+  const ex = meta.app_extras || {};
+  const toPerson = (x, role) => {
+    if (typeof x === 'string') x = { name: x };
     if (!x || typeof x !== 'object' || !x.name) return null;
     let photo = x.photo || x.image || x.profile_path || '';
     if (photo && photo[0] === '/') photo = 'https://image.tmdb.org/t/p/w185' + photo;
     photo = photo.replace('image.tmdb.org/t/p/w500/', 'image.tmdb.org/t/p/w185/');
-    return { name: String(x.name), role: x.character || x.role || '', photo: /^https?:\/\//i.test(photo) ? photo : '' };
-  }).filter(Boolean).slice(0, 15);
+    return { name: String(x.name), role: role || x.character || x.role || '', photo: /^https?:\/\//i.test(photo) ? photo : '' };
+  };
+  const dirRaw = Array.isArray(ex.directors) && ex.directors.length ? ex.directors : metaList(meta, ['director', 'directors'], 'Directors');
+  const castRaw = Array.isArray(ex.cast) ? ex.cast : (Array.isArray(meta.cast) && meta.cast.some(x => x && typeof x === 'object') ? meta.cast : []);
+  const seen = new Set(), out = [];
+  [...dirRaw.map(x => toPerson(x, 'Director')), ...castRaw.map(x => toPerson(x))].forEach(p => {
+    if (!p) return;
+    const k = p.name.trim().toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k); out.push(p);
+  });
+  return out.slice(0, 16);
 }
 function castRowHtml(people) {
   if (!people.some(p => p.photo)) return '';
@@ -1514,7 +1525,7 @@ function renderTitle(meta) {
       <button class="watchlist-btn ${titleSaved ? 'saved' : ''}" id="saveBtn">${ICONS.bookmark} ${titleSaved ? 'Remove from Watchlist' : 'Add to Watchlist'}</button>
 
       ${castRow}
-      ${director ? `<div class="fact-row"><b>Director</b><span>${esc(director)}</span></div>` : ''}
+      ${director && !castRow ? `<div class="fact-row"><b>Director</b><span>${esc(director)}</span></div>` : ''}
       ${writer ? `<div class="fact-row"><b>Writer</b><span>${esc(writer)}</span></div>` : ''}
       ${cast && !castRow ? `<div class="fact-row"><b>Cast</b><span>${esc(cast)}</span></div>` : ''}
 
