@@ -695,8 +695,8 @@ function cacheSet(map, key, val, max) {
   if (map.size > max) map.delete(map.keys().next().value);
 }
 
-// Search = IMDb first (its own suggestion endpoint). Tried straight from the browser first; if the browser
-// cannot reach it (CORS / network) the Vercel proxy /api/imdb-search is used instead. Nuvio results follow below.
+// Search = IMDb (its own suggestion endpoint). Tried straight from the browser first; if the browser
+// cannot reach it (CORS / network) the Vercel proxy /api/imdb-search is used instead. Nuvio is only the backup engine.
 const imdbSearchCache = new Map();
 let imdbDirectOk = true; // turns false after a failed direct call, so later searches go straight to the proxy
 const IMDB_KIND = { movie: 'movie', tvMovie: 'movie', tvSeries: 'series', tvMiniSeries: 'series' };
@@ -731,7 +731,7 @@ async function imdbSearch(query) {
   return items;
 }
 
-// Nuvio catalog search: the same kind of titles, used (a) below the IMDb rows and (b) alone when IMDb fails
+// Nuvio catalog search: the backup engine, used only when IMDb search does not work
 const nuvioSearchCache = new Map();
 const NUVIO_SEARCH = [['movie', 'popular-movies'], ['series', 'popular-series']];
 async function nuvioSearch(query) {
@@ -747,35 +747,36 @@ async function nuvioSearch(query) {
   if (parts.every(p => p === null)) throw new Error('nuvio search failed');
   const lists = parts.map(p => p || []), items = [];
   for (let i = 0; i < Math.max(...lists.map(l => l.length)); i++) lists.forEach(l => { if (l[i]) items.push(l[i]); }); // movie, series, movie, series ...
-  cacheSet(nuvioSearchCache, key, items, 60);
-  return items;
+  const out = items.slice(0, 30);
+  cacheSet(nuvioSearchCache, key, out, 60);
+  return out;
 }
-// IMDb rows first (they also borrow Nuvio's rating / poster); Nuvio rows follow, minus duplicates
-function mergeSearch(imdb, nuvio) {
-  const norm = m => (m.mediaType || '') + '|' + String(m.name || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() + '|' + String(m.releaseInfo || '').slice(0, 4);
-  const byId = new Map(nuvio.map(m => [m.id, m]));
-  const seen = new Set(), out = [];
-  imdb.forEach(m => {
-    const n = byId.get(m.id);
-    const item = n ? { ...m, imdbRating: n.imdbRating || '', poster: m.poster || n.poster || '' } : m;
-    out.push(item); seen.add('id|' + m.id); seen.add(norm(item));
-  });
-  nuvio.forEach(m => {
-    if (seen.has('id|' + m.id) || seen.has(norm(m))) return;
-    seen.add('id|' + m.id); seen.add(norm(m)); out.push(m);
-  });
-  return out.slice(0, 30);
+
+// ONE search engine at a time. IMDb has the priority: when the site opens, one test request decides.
+// IMDb works -> only IMDb results. IMDb does not work (or stops working later) -> silently Nuvio only.
+let searchEngine = 'imdb'; // 'imdb' | 'nuvio'
+let engineCheck = null;
+function checkSearchEngine() {
+  if (!engineCheck) engineCheck = (async () => {
+    try {
+      const d = await imdbFetchJson('inception');
+      if (!d || !Array.isArray(d.d) || !d.d.some(x => x && /^tt\d+$/.test(x.id || ''))) throw new Error('imdb gave no usable answer');
+    } catch (_) { searchEngine = 'nuvio'; }
+  })();
+  return engineCheck;
 }
+checkSearchEngine(); // runs once per visit, in the background
+
 async function searchTitles(query, onPartial, signal) {
-  const nuvioP = nuvioSearch(query).then(r => ({ ok: true, r }), () => ({ ok: false, r: [] })); // starts at once, in parallel
-  let imdb = [], imdbFailed = false;
-  try { imdb = await imdbSearch(query); } catch (_) { imdbFailed = true; }
+  await checkSearchEngine();
+  let items = null;
+  if (searchEngine === 'imdb') {
+    try { items = await imdbSearch(query); } catch (_) { searchEngine = 'nuvio'; } // IMDb died: switch for the rest of the visit
+  }
   if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
-  if (imdb.length && onPartial) onPartial(imdb); // IMDb rows appear at once, Nuvio rows join below
-  const nuvio = await nuvioP;
+  if (items === null) items = await nuvioSearch(query); // throws (-> "Search failed") only if Nuvio is down too
   if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
-  if (imdbFailed && !nuvio.ok) throw new Error('search failed'); // both sources down -> "Search failed"
-  return mergeSearch(imdb, nuvio.r);
+  return items;
 }
 
 async function getMeta(type, id) {
@@ -1459,11 +1460,10 @@ document.getElementById('backBtn').addEventListener('click', goBack);
 
 // Share (detail page, right side of the Back row): system share sheet, or copy the link when there is none
 const shareBtn = document.getElementById('shareBtn');
-let shareTitle = '';
 shareBtn.addEventListener('click', async () => {
   if (shareBtn.dataset.busy) return;
   if (navigator.share) {
-    try { await navigator.share({ title: shareTitle, text: shareTitle + ' on OpenStream', url: shareBtn.dataset.url }); return; }
+    try { await navigator.share({ url: shareBtn.dataset.url }); return; } // link only: the chat then shows just the preview card
     catch (e) { if (e && e.name === 'AbortError') return; }
   }
   copyLink(shareBtn);
@@ -1550,7 +1550,6 @@ function castRowHtml(people) {
 function renderTitle(meta) {
   if (meta) { // share link = the page that carries the preview image (/t/<type>/<id>)
     const sid = /^tt\d+$/.test(meta.imdb_id || '') ? meta.imdb_id : currentId;
-    shareTitle = meta.name || 'OpenStream';
     shareBtn.dataset.url = `${location.origin}/t/${currentType}/${sid}`;
     shareBtn.style.display = '';
   }
