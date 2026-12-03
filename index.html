@@ -22,9 +22,8 @@
 <meta name="twitter:image" content="https://openstream-tv.vercel.app/og-home.png">
 <!--/og-default-->
 <meta name="theme-color" content="#100e0c">
-<script>try{if(localStorage.getItem("os_theme")==="light"){document.documentElement.setAttribute("data-theme","light");document.querySelector('meta[name="theme-color"]').setAttribute("content","#f3ecdc");}}catch(e){}</script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27%3E%3Crect width=%2724%27 height=%2724%27 fill=%27%23100e0c%27/%3E%3Cg transform=%27translate(4.8 4.8) scale(0.6)%27 fill=%27none%27 stroke=%27%23cda24e%27 stroke-width=%272%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27%3E%3Cpath d=%27M3 3h18v18H3z%27/%3E%3Cpath d=%27M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4%27/%3E%3C/g%3E%3C/svg%3E">
-<link rel="preconnect" href="https://v3-cinemeta.strem.io" crossorigin>
+<link rel="preconnect" href="https://catalog.nuvio.tv" crossorigin>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap">
 <link rel="stylesheet" href="/style.css?v=14">
@@ -46,9 +45,9 @@
       <button class="icon-btn" id="openSearchBtn" aria-label="Search">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/></svg>
       </button>
-      <button class="icon-btn" id="themeBtn" type="button" aria-label="Switch to light mode" title="Switch to light mode">
-        <svg class="ti-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
-        <svg class="ti-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <button class="icon-btn" id="profileBtn" type="button" aria-label="Account" title="Account">
+        <svg class="pi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg>
+        <img class="pi-avatar" alt="" hidden>
       </button>
       <button class="icon-btn" id="openSettingsBtn" aria-label="Settings" onclick="openSettings()">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
@@ -79,7 +78,7 @@
     <div class="search-top-row">
       <form class="search-input-row" id="searchForm" role="search" action="javascript:void(0)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/></svg>
-        <input id="q" type="text" placeholder="Search movies & series" autocomplete="off" enterkeyhint="search">
+        <input id="q" type="text" placeholder="Search movies &amp; series" autocomplete="off" enterkeyhint="search">
       </form>
       <button class="close-search-btn" id="closeSearchBtn" aria-label="Close">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -128,10 +127,10 @@
 
 <div class="set-overlay" id="setOverlay">
   <div class="set-box">
-    <h3>Sources</h3>
-    <p>Catalog and details come from the built-in Cinemeta. Add one or more Stremio addons to get streams.</p>
+    <h3>Settings</h3>
+    <p>Catalog and details come from the built-in Nuvio catalog. Add one or more Stremio addons to get streams.</p>
     <label>Catalog</label>
-    <div class="static">Cinemeta (built-in)</div>
+    <div class="static">Nuvio Catalog (built-in)</div>
     <label>Stream addons</label>
     <div class="addon-list" id="addonList"></div>
     <div class="add-row">
@@ -144,22 +143,23 @@
       <div class="tx"><b>Show only playable links</b><small>Only links with a Play button. Hides magnet links, download-only servers and Copy link. On by default.</small></div>
       <button type="button" class="switch" id="playableSwitch" role="switch" aria-checked="true" aria-label="Show only playable links"><i></i></button>
     </div>
-    <label>Database</label>
-    <div class="set-actions tight">
-      <button id="dbExport">Export database</button>
-      <button id="dbImport">Import database</button>
-    </div>
-    <input type="file" id="dbFile" accept="application/json,.json" hidden>
-    <div class="s-note">Includes your addons and watchlist. Addon URLs can contain private keys, so keep the file to yourself.</div>
-    <div id="installBox">
-      <label>App</label>
-      <div class="set-actions tight"><button id="installBtn">Install OpenStream</button></div>
-      <div class="set-note" id="installHint" style="margin-top:6px"></div>
+    <div id="playerBox">
+      <label>Default player</label>
+      <select class="set-select" id="playerSelect" aria-label="Default player"></select>
+      <div class="set-note" id="playerHint" style="margin-top:6px"></div>
     </div>
     <p class="set-note">OpenStream does not host or provide any content. Add only addons for content you have the right to access.</p>
     <div class="set-actions"><button id="addonClose">Close</button></div>
   </div>
 </div>
+
+<div class="set-overlay" id="accOverlay">
+  <div class="set-box acc-box" role="dialog" aria-modal="true" aria-label="Account">
+    <div id="accView"></div>
+    <div class="set-actions"><button id="accClose">Close</button></div>
+  </div>
+</div>
+<input type="file" id="dbFile" accept="application/json,.json" hidden>
 <div id="infoModal" class="im" role="dialog" aria-modal="true" aria-labelledby="infoTitle">
   <div class="im-sheet">
     <div class="im-head"><span id="infoTitle">Details</span><button id="infoClose" type="button" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></div>
