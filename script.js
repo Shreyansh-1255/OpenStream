@@ -11,6 +11,40 @@
 
 const CATALOG_BASE = 'https://catalog.nuvio.tv'; // Nuvio Catalog addon (TMDB): catalogs + title details
 
+/* ---------- device, players and account state (declared early: the rest of the file calls into it) ---------- */
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
+const PLAYER_KEY = 'openstream_player';
+const ACC_KEY = 'openstream_account';
+const DELETED_KEY = 'openstream_deleted';
+const SETTINGS_AT_KEY = 'openstream_settings_at';
+const STORE_PLAY = 'https://play.google.com/store/apps/details?id=';
+const andIntent = pkg => (u, scheme, rest) => `intent://${rest}#Intent;package=${pkg};type=video/any;scheme=${scheme};end`;
+// external players this device can open; the first one is the default
+const PLAYERS = IS_IOS ? [
+  { id: 'outplayer', name: 'Outplayer', store: 'https://apps.apple.com/app/id1449923287', href: (u, s, rest) => 'outplayer://' + rest },
+  { id: 'vlc', name: 'VLC', store: 'https://apps.apple.com/app/id650377962', href: u => 'vlc-x-callback://x-callback-url/stream?url=' + encodeURIComponent(u) },
+  { id: 'infuse', name: 'Infuse', store: 'https://apps.apple.com/app/id1136220934', href: u => 'infuse://x-callback-url/play?url=' + encodeURIComponent(u) },
+] : IS_ANDROID ? [
+  { id: 'mpv', name: 'MPV', store: STORE_PLAY + 'is.xyz.mpv', href: andIntent('is.xyz.mpv') },
+  { id: 'vlc', name: 'VLC', store: STORE_PLAY + 'org.videolan.vlc', href: andIntent('org.videolan.vlc') },
+  { id: 'mx', name: 'MX Player', store: STORE_PLAY + 'com.mxtech.videoplayer.ad', href: andIntent('com.mxtech.videoplayer.ad') },
+] : [];
+function currentPlayer() {
+  let id = null; try { id = localStorage.getItem(PLAYER_KEY); } catch (_) {}
+  return PLAYERS.find(p => p.id === id) || PLAYERS[0] || null;
+}
+let ACC = null; // the logged-in account on this device: { username, token, avatar }, or null
+try { const a = JSON.parse(localStorage.getItem(ACC_KEY)); if (a && typeof a.username === 'string' && typeof a.token === 'string') ACC = a; } catch (_) {}
+const saveAcc = () => { try { ACC ? localStorage.setItem(ACC_KEY, JSON.stringify(ACC)) : localStorage.removeItem(ACC_KEY); } catch (_) {} };
+let SYNC_APPLYING = false; // true while a sync writes into local storage (so that write does not start another sync)
+// "deleted" notes (key -> time) let a removal travel to the other devices instead of the item coming back
+const readDeleted = () => { try { const d = JSON.parse(localStorage.getItem(DELETED_KEY)); return d && typeof d === 'object' && !Array.isArray(d) ? d : {}; } catch (_) { return {}; } };
+const writeDeleted = d => { try { localStorage.setItem(DELETED_KEY, JSON.stringify(d)); } catch (_) {} };
+function markDeleted(k) { const d = readDeleted(); d[k] = Date.now(); writeDeleted(d); scheduleSync(); }
+function clearDeleted(k) { const d = readDeleted(); if (k in d) { delete d[k]; writeDeleted(d); } }
+function touchSettings() { try { localStorage.setItem(SETTINGS_AT_KEY, String(Date.now())); } catch (_) {} scheduleSync(); }
+
 // Stream addons are user-configurable (Settings -> gear icon). No addon is bundled.
 const ADDONS_KEY = 'openstream_addons';
 const LEGACY_ADDON_KEY = 'openstream_addon';
@@ -41,7 +75,7 @@ let ADDONS = loadAddons();
 const PLAYABLE_KEY = 'openstream_playable_only';
 let ONLY_PLAYABLE = true; // "Show only playable links" is ON by default
 try { ONLY_PLAYABLE = localStorage.getItem(PLAYABLE_KEY) !== '0'; } catch (_) {}
-function saveAddons() { try { localStorage.setItem(ADDONS_KEY, JSON.stringify(ADDONS)); } catch (_) {} }
+function saveAddons() { try { localStorage.setItem(ADDONS_KEY, JSON.stringify(ADDONS)); } catch (_) {} scheduleSync(); }
 const addonEndpoint = (a, path) => a.base + path + (a.query || '');
 function addonSupports(a, type, id) {
   const okType = !Array.isArray(a.types) || a.types.includes(type);
@@ -602,8 +636,6 @@ function downloadLabel(label) {
   return l ? `Download (${l})` : 'Download';
 }
 // Two equal buttons per link: Copy link + Play in an external player (Outplayer on iPhone/iPad, MPV elsewhere)
-const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const IS_ANDROID = /Android/i.test(navigator.userAgent);
 // "Play in ..." can't ask the phone whether the app exists, so: open the app link and watch whether the page is left
 // (the app opened). If the page just stays there, the app is most likely missing -> tell the person to install it.
 let playToastTimer;
@@ -634,21 +666,19 @@ function launchApp(href, app, installUrl) {
 function playExternal(el) {
   const url = el.dataset.url || '';
   const m = url.match(/^(https?):\/\/(.+)$/i);
-  if (!m) { copyLink(el); return; }
-  const scheme = m[1].toLowerCase(), rest = m[2];
-  // same link formats Stremio uses: Outplayer = "outplayer://host/path", Android = intent://host/path#Intent;...
-  if (IS_IOS) launchApp('outplayer://' + rest, 'Outplayer', 'https://apps.apple.com/app/id1449923287');
-  else if (IS_ANDROID) launchApp('intent://' + rest + '#Intent;package=is.xyz.mpv;type=video/any;scheme=' + scheme + ';end', 'MPV', 'https://play.google.com/store/apps/details?id=is.xyz.mpv');
-  else copyLink(el); // computer: no app to open, so just copy the link
+  const p = currentPlayer();
+  if (!m || !p) { copyLink(el); return; } // computer: no player app to open, so just copy the link
+  launchApp(p.href(url, m[1].toLowerCase(), m[2]), p.name, p.store);
 }
 // 10Gbps servers are download-only (they can't be streamed), so they get a single Copy button
 const isDownloadOnly = label => /^10\s*-?\s*gbps$/i.test(String(label || '').trim());
 function streamButtons(m, label, dlOnly) {
-  const play = IS_IOS ? 'Play in Outplayer' : 'Play in MPV';
+  const pl = currentPlayer();
+  const play = pl ? 'Play in ' + pl.name : '';
   const name = label ? `<div class="srv-name">${esc(label)}</div>` : '';
   const copy = (txt) => `<button type="button" class="sb dl" data-url="${esc(m.url)}" onclick="copyLink(this)" aria-label="Copy original link">${ICONS.copy} ${txt}</button>`;
   if (dlOnly) return name + `<div class="s-btns one">${copy('Copy link (download only)')}</div>`;
-  if (!IS_IOS && !IS_ANDROID) return name + `<div class="s-btns one">${copy('Copy link')}</div>`;
+  if (!pl) return name + `<div class="s-btns one">${copy('Copy link')}</div>`;
   if (ONLY_PLAYABLE) return name + `<div class="s-btns one"><button type="button" class="sb vlc" data-url="${esc(m.url)}" onclick="playExternal(this)">${ICONS.play} ${play}</button></div>`;
   return name + `<div class="s-btns"><button type="button" class="sb vlc" data-url="${esc(m.url)}" onclick="playExternal(this)">${ICONS.play} ${play}</button>${copy('Copy link')}</div>`;
 }
@@ -673,19 +703,21 @@ function readSaved() {
   catch { return []; }
 }
 function writeSaved(list) {
-  try { localStorage.setItem(SAVED_KEY, JSON.stringify(list)); return true; }
+  try { localStorage.setItem(SAVED_KEY, JSON.stringify(list)); scheduleSync(); return true; }
   catch (_) { return false; }
 }
 function addSaved({ id, type, name, poster, year, rating }) {
   const list = readSaved();
   if (!list.find((i) => i.id === id && i.type === type)) {
     list.unshift({ id, type, name, poster, year, rating, savedAt: new Date().toISOString() });
+    clearDeleted('w|' + type + ':' + id);
     writeSaved(list);
   }
   return list;
 }
 function removeSaved(type, id) {
   const list = readSaved().filter((i) => !(i.id === id && i.type === type));
+  markDeleted('w|' + type + ':' + id);
   writeSaved(list);
   return list;
 }
@@ -884,25 +916,6 @@ openSearchBtn.addEventListener('click', () => openSearch());
 /* ---- app-like feel: no pinch or double-tap zoom (the page also sets touch-action and the viewport tag) ---- */
 ['gesturestart', 'gesturechange', 'gestureend'].forEach(ev => document.addEventListener(ev, e => e.preventDefault())); // Safari
 
-/* ---- theme: dark <-> light (choice is remembered; the <head> script applies it before first paint) ---- */
-function applyTheme(light, save) {
-  document.documentElement.classList.add('theme-anim'); // short colour fade while switching
-  clearTimeout(applyTheme.t);
-  applyTheme.t = setTimeout(() => document.documentElement.classList.remove('theme-anim'), 350);
-  if (light) document.documentElement.setAttribute('data-theme', 'light');
-  else document.documentElement.removeAttribute('data-theme');
-  const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', light ? '#f3ecdc' : '#100e0c');
-  const b = document.getElementById('themeBtn');
-  if (b) { const l = light ? 'Switch to dark mode' : 'Switch to light mode'; b.setAttribute('aria-label', l); b.title = l; }
-  if (save) { try { localStorage.setItem('os_theme', light ? 'light' : 'dark'); } catch (_) {} }
-}
-(function () {
-  const light = document.documentElement.getAttribute('data-theme') === 'light';
-  const b = document.getElementById('themeBtn');
-  if (b) { const l = light ? 'Switch to dark mode' : 'Switch to light mode'; b.setAttribute('aria-label', l); b.title = l; }
-  document.getElementById('themeBtn').addEventListener('click', () => applyTheme(document.documentElement.getAttribute('data-theme') !== 'light', true));
-})();
 closeSearchBtn.addEventListener('click', closeSearch);
 // stop any pending / running search and forget its results
 function cancelSearch() {
@@ -1848,7 +1861,7 @@ function openSettings() {
   renderAddonList();
   addonInput.value = '';
   setStatus('');
-  updateInstallBox();
+  syncPlayerSelect();
   syncPlayableSwitch();
   setOverlay.classList.add('open');
   document.body.classList.add('lock');
@@ -1864,6 +1877,7 @@ addonListEl.addEventListener('click', e => {
   if (e.target.closest('.addon-confirm')) {
     if (confirmRemove < 0 || confirmRemove >= ADDONS.length) return;
     const gone = ADDONS.splice(confirmRemove, 1)[0];
+    markDeleted('a|' + gone.base + (gone.query || ''));
     confirmRemove = -1;
     saveAddons();
     renderAddonList();
@@ -1896,7 +1910,8 @@ async function addAddon() {
     const idPrefixes = (res && res.idPrefixes) || m.idPrefixes;
     if (Array.isArray(types) && !types.some(x => x === 'movie' || x === 'series')) throw new AddonError('This addon does not support movies or series.');
     const name = String(m.name || hostOf(p.base)).slice(0, 60);
-    ADDONS.push({ name, base: p.base, query: p.query, types: Array.isArray(types) ? types : null, idPrefixes: Array.isArray(idPrefixes) ? idPrefixes : null });
+    clearDeleted('a|' + p.base + p.query);
+    ADDONS.push({ name, base: p.base, query: p.query, types: Array.isArray(types) ? types : null, idPrefixes: Array.isArray(idPrefixes) ? idPrefixes : null, addedAt: Date.now() });
     saveAddons();
     renderAddonList();
     addonInput.value = '';
@@ -1918,15 +1933,402 @@ playableSwitch.addEventListener('click', () => {
   ONLY_PLAYABLE = !ONLY_PLAYABLE;
   try { localStorage.setItem(PLAYABLE_KEY, ONLY_PLAYABLE ? '1' : '0'); } catch (_) {}
   syncPlayableSwitch();
+  touchSettings();
   setStatus(ONLY_PLAYABLE ? 'Showing only playable links.' : 'Showing all links, including magnet and download-only.', 'ok');
   refreshStreams();
 });
 syncPlayableSwitch();
 
-const installBox = document.getElementById('installBox');
-const installBtn = document.getElementById('installBtn');
-const installHint = document.getElementById('installHint');
+const playerBox = document.getElementById('playerBox');
+const playerSelect = document.getElementById('playerSelect');
+const playerHint = document.getElementById('playerHint');
+function syncPlayerSelect() {
+  playerBox.style.display = PLAYERS.length ? '' : 'none'; // computers have no player app to open
+  if (!PLAYERS.length) return;
+  const cur = currentPlayer();
+  playerSelect.innerHTML = PLAYERS.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
+  playerSelect.value = cur.id;
+  playerHint.textContent = `Used by the Play button on stream cards. ${cur.name} must be installed on this device. This choice stays on this device.`;
+}
+playerSelect.addEventListener('change', () => {
+  try { localStorage.setItem(PLAYER_KEY, playerSelect.value); } catch (_) {}
+  touchSettings();
+  syncPlayerSelect();
+  setStatus('Default player: ' + currentPlayer().name, 'ok');
+});
+syncPlayerSelect();
+
+/* ======================================================================
+   ACCOUNT (optional). Username + password, no email. Cloud copy of the watchlist,
+   addons and settings via /api/account/*. Everything keeps working without it.
+   ====================================================================== */
+const accOverlay = document.getElementById('accOverlay');
+const accViewEl = document.getElementById('accView');
 const dbFile = document.getElementById('dbFile');
+const profileBtn = document.getElementById('profileBtn');
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+let accMode = 'guest';   // guest | signup | login | user | password | delete
+let accAvail = null;     // null = not checked yet, true / false = answer of /api/account/status
+const SYNC = { state: 'idle', at: 0, msg: '' };
+
+/* ---- avatars: the pool is /avatars.json (a list of image URLs); only the URL is stored in the account ---- */
+const AV_RE = /^https:\/\/cdn\.ipaslogo\.com\/logos\/[\w.-]+\.(png|webp|jpe?g)$/i;
+let AVATARS = null;
+async function loadAvatars() {
+  if (AVATARS) return AVATARS;
+  try {
+    const r = await fetch('/avatars.json', { cache: 'no-cache' });
+    const a = await r.json();
+    AVATARS = Array.isArray(a) ? [...new Set(a.filter(u => typeof u === 'string' && AV_RE.test(u)))] : [];
+  } catch (_) { AVATARS = []; }
+  return AVATARS;
+}
+async function pickAvatar(exclude) {
+  const all = await loadAvatars();
+  const pool = all.filter(u => u !== exclude);
+  const from = pool.length ? pool : all;
+  return from.length ? from[Math.floor(Math.random() * from.length)] : '';
+}
+const avHtml = (url, name, cls) => `<span class="av ${cls || ''}" data-i="${esc(String(name || '').trim().charAt(0).toUpperCase())}">${url ? `<img src="${esc(url)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}</span>`;
+const PERSON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg>';
+
+function renderProfileBtn() {
+  const img = profileBtn.querySelector('.pi-avatar'), ic = profileBtn.querySelector('.pi-icon');
+  const show = !!(ACC && ACC.avatar && AV_RE.test(ACC.avatar));
+  img.onerror = () => { img.hidden = true; ic.style.display = ''; };
+  img.hidden = !show;
+  ic.style.display = show ? 'none' : '';
+  if (show) img.src = ACC.avatar;
+  profileBtn.classList.toggle('has-av', show);
+  profileBtn.setAttribute('aria-label', ACC ? 'Account: ' + ACC.username : 'Account');
+}
+
+/* ---- server calls ---- */
+async function accApi(path, opt = {}) {
+  const { method = 'POST', body, auth = true } = opt;
+  const headers = { 'Content-Type': 'application/json' };
+  if (auth && ACC) headers.Authorization = 'Bearer ' + ACC.token;
+  let r;
+  try {
+    r = await fetch('/api/account/' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal: AbortSignal.timeout(15000) });
+  } catch (_) { throw Object.assign(new Error('Could not reach the server. Check your connection.'), { status: 0 }); }
+  let data = {};
+  try { data = await r.json(); } catch (_) {}
+  if (r.status === 401 && auth && ACC) sessionEnded(); // 401 = this login is no longer valid (403 = wrong password, stays logged in)
+  if (!r.ok) throw Object.assign(new Error(data.error || `Something went wrong (HTTP ${r.status}).`), { status: r.status });
+  return data;
+}
+function localLogout() {
+  ACC = null; saveAcc(); renderProfileBtn();
+  SYNC.state = 'idle'; SYNC.at = 0;
+}
+function sessionEnded() {
+  localLogout();
+  if (accOverlay.classList.contains('open')) { accMode = 'login'; renderAccount(); accSay('Your login ended. Please log in again.', 'err'); }
+}
+
+/* ---- sync: merge this device with the cloud copy, never lose anything ---- */
+const localData = () => ({ watchlist: readSaved(), addons: ADDONS.map(a => ({ ...a })), deleted: readDeleted(), settings: { playableOnly: ONLY_PLAYABLE }, settingsAt: +localStorage.getItem(SETTINGS_AT_KEY) || 0 });
+const wTime = x => Date.parse(x.savedAt) || 0;
+function mergeData(L, C) {
+  C = C && typeof C === 'object' ? C : {};
+  const del = {};
+  [C.deleted, L.deleted].forEach(d => Object.entries(d && typeof d === 'object' ? d : {}).forEach(([k, v]) => { if (+v > 0) del[k] = Math.max(del[k] || 0, +v); }));
+  const wl = new Map();
+  [...(Array.isArray(C.watchlist) ? C.watchlist.map(normWatchItem) : []), ...L.watchlist].forEach(x => {
+    if (!x) return;
+    const k = 'w|' + x.type + ':' + x.id;
+    if (del[k] && wTime(x) <= del[k]) return;
+    const prev = wl.get(k);
+    if (!prev || wTime(x) > wTime(prev)) wl.set(k, x);
+  });
+  const ad = new Map();
+  [...(Array.isArray(C.addons) ? C.addons.map(sanitizeAddon) : []), ...L.addons].forEach(x => {
+    if (!x) return;
+    const k = 'a|' + x.base + (x.query || '');
+    if (del[k] && (x.addedAt || 0) <= del[k]) return;
+    const prev = ad.get(k);
+    if (!prev || (x.addedAt || 0) > (prev.addedAt || 0)) ad.set(k, x);
+  });
+  const keep = {}, cutoff = Date.now() - 90 * 864e5;
+  Object.entries(del).forEach(([k, t]) => { if (t > cutoff && !wl.has(k) && !ad.has(k)) keep[k] = t; });
+  const cloudNewer = (+C.settingsAt || 0) > L.settingsAt && C.settings && typeof C.settings.playableOnly === 'boolean';
+  return {
+    watchlist: [...wl.values()].sort((a, b) => wTime(b) - wTime(a)).slice(0, 1000),
+    addons: [...ad.values()].slice(0, 50),
+    deleted: Object.fromEntries(Object.entries(keep).sort((a, b) => b[1] - a[1]).slice(0, 500)),
+    settings: { playableOnly: cloudNewer ? C.settings.playableOnly : L.settings.playableOnly },
+    settingsAt: cloudNewer ? +C.settingsAt : L.settingsAt,
+  };
+}
+const canon = d => JSON.stringify({
+  w: (d.watchlist || []).map(x => x.type + ':' + x.id + '@' + x.savedAt).sort(),
+  a: (d.addons || []).map(x => x.base + (x.query || '') + '@' + (x.addedAt || 0)).sort(),
+  d: Object.entries(d.deleted || {}).sort(),
+  s: [(d.settings || {}).playableOnly, d.settingsAt || 0],
+});
+function applyMerged(m) {
+  SYNC_APPLYING = true;
+  try {
+    writeSaved(m.watchlist);
+    ADDONS = m.addons; saveAddons();
+    writeDeleted(m.deleted);
+    if (m.settingsAt > (+localStorage.getItem(SETTINGS_AT_KEY) || 0) && typeof m.settings.playableOnly === 'boolean') {
+      ONLY_PLAYABLE = m.settings.playableOnly;
+      try { localStorage.setItem(PLAYABLE_KEY, ONLY_PLAYABLE ? '1' : '0'); localStorage.setItem(SETTINGS_AT_KEY, String(m.settingsAt)); } catch (_) {}
+      syncPlayableSwitch();
+    }
+  } finally { SYNC_APPLYING = false; }
+  renderAddonList(); loadSaved();
+}
+const agoText = t => { const s = Math.max(0, Math.round((Date.now() - t) / 1000)); return s < 10 ? 'just now' : s < 60 ? s + ' seconds ago' : s < 3600 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago'; };
+const syncText = () => SYNC.state === 'syncing' ? 'Syncing...' : SYNC.state === 'error' ? 'Could not sync: ' + SYNC.msg : SYNC.at ? 'Synced ' + agoText(SYNC.at) : 'Not synced yet';
+function setSyncState(state, msg) {
+  SYNC.state = state; SYNC.msg = msg || '';
+  if (state === 'ok') SYNC.at = Date.now();
+  const el = document.getElementById('accSyncTxt'); if (el) el.textContent = syncText();
+}
+async function syncNow() {
+  if (!ACC) return false;
+  if (syncNow.busy) { syncNow.again = true; return false; }
+  syncNow.busy = true; setSyncState('syncing');
+  let ok = false;
+  try {
+    for (let i = 0; i < 3; i++) {
+      const cloud = await accApi('data', { method: 'GET' });
+      if (cloud.avatar && AV_RE.test(cloud.avatar) && cloud.avatar !== ACC.avatar) { ACC.avatar = cloud.avatar; saveAcc(); renderProfileBtn(); }
+      const merged = mergeData(localData(), cloud.data);
+      applyMerged(merged);
+      if (cloud.data && canon(cloud.data) === canon(merged)) { ok = true; break; }
+      try { await accApi('data', { method: 'PUT', body: { data: merged, baseVersion: cloud.version } }); ok = true; break; }
+      catch (e) { if (e.status !== 409) throw e; } // somebody else wrote in between: read again and merge again
+    }
+    setSyncState(ok ? 'ok' : 'error', ok ? '' : 'please try again');
+  } catch (e) { if (ACC) setSyncState('error', e.message); }
+  finally { syncNow.busy = false; if (syncNow.again) { syncNow.again = false; scheduleSync(); } }
+  return ok;
+}
+function scheduleSync() {
+  if (!ACC || SYNC_APPLYING) return;
+  clearTimeout(scheduleSync.t);
+  scheduleSync.t = setTimeout(syncNow, 2500);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && ACC && Date.now() - SYNC.at > 60000) syncNow(); });
+
+/* ---- the popup ---- */
+function accSay(msg, cls) { const el = document.getElementById('accStatus'); if (el) { el.textContent = msg || ''; el.className = 'set-status ' + (cls || ''); } }
+const statusHtml = '<div class="set-status" id="accStatus" role="status"></div>';
+const backupHtml = () => `<label>Backup</label>
+  <div class="set-actions tight"><button data-act="export">Export backup</button><button data-act="import">Import backup</button></div>
+  <div class="s-note">A JSON file with your watchlist, addons and settings${ACC ? ', plus your username' : ''}. Addon URLs can contain private keys, so keep the file to yourself. Your password is never in it.</div>`;
+function installHtml() {
+  if (isStandalone()) return '<div id="installBox"></div>';
+  return `<div id="installBox"><label>App</label>${deferredInstall ? '<div class="set-actions tight"><button data-act="install">Install OpenStream</button></div>' : ''}<div class="s-note">${deferredInstall ? '' : (IS_IOS ? 'To install: tap Share, then "Add to Home Screen".' : 'To install: open your browser menu, then choose "Install app" or "Add to Home screen".')}</div></div>`;
+}
+const field = (id, label, extra) => `<label for="${id}">${label}</label><input id="${id}" ${extra || ''}>`;
+const USER_ATTR = 'autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="20"';
+function renderAccount() {
+  let h = '';
+  if (accMode === 'guest') {
+    h = `<div class="acc-hero"><span class="av big">${PERSON_SVG}</span><h3>Your OpenStream account</h3><p>Optional. OpenStream works fine without one.</p></div>
+      <ul class="acc-perks">
+        <li><b>The same watchlist everywhere.</b> Open OpenStream on any phone or PC and your saved titles and addons are there.</li>
+        <li><b>A cloud backup.</b> Clearing your browser or changing phones will not wipe them.</li>
+        <li><b>Your own avatar.</b> You get a random one and can shuffle until you like it.</li>
+        <li><b>No email needed.</b> Just a username and a password.</li>
+      </ul>`
+      + (accAvail === false ? '<div class="s-note err">Accounts are not available right now. The app works as usual, and you can still make a backup below.</div>'
+        : `<div class="set-actions"><button class="primary" data-act="to-signup"${accAvail ? '' : ' disabled'}>Create account</button><button data-act="to-login"${accAvail ? '' : ' disabled'}>Log in</button></div>`)
+      + backupHtml() + installHtml() + statusHtml;
+  } else if (accMode === 'signup') {
+    h = `<h3>Create account</h3><p>Pick a username and a password. That is all.</p>
+      ${field('accUser', 'Username', USER_ATTR + ' placeholder="3-20 letters, numbers, . _ -"')}
+      ${field('accPass', 'Password', 'type="password" autocomplete="new-password" maxlength="128" placeholder="At least 8 characters"')}
+      ${field('accPass2', 'Confirm password', 'type="password" autocomplete="new-password" maxlength="128"')}
+      <div class="acc-warn"><b>Save your username and password somewhere safe.</b> Use a notes app or a password manager. There is no email, so a lost password cannot be recovered. Do not reuse a password from another site.</div>
+      <label class="acc-check"><input type="checkbox" id="accSaved"><span>I have saved my username and password.</span></label>
+      <div class="set-actions"><button data-act="to-guest">Back</button><button class="primary" data-act="signup" id="accGo" disabled>Create account</button></div>${statusHtml}`;
+  } else if (accMode === 'login') {
+    h = `<h3>Log in</h3><p>Welcome back.</p>
+      ${field('accUser', 'Username', USER_ATTR)}
+      ${field('accPass', 'Password', 'type="password" autocomplete="current-password" maxlength="128"')}
+      <div class="set-actions"><button data-act="to-guest">Back</button><button class="primary" data-act="login" id="accGo">Log in</button></div>${statusHtml}`;
+  } else if (accMode === 'password') {
+    h = `<h3>Change password</h3><p>Other devices will be logged out. This one stays logged in.</p>
+      ${field('accCur', 'Current password', 'type="password" autocomplete="current-password" maxlength="128"')}
+      ${field('accPass', 'New password', 'type="password" autocomplete="new-password" maxlength="128" placeholder="At least 8 characters"')}
+      ${field('accPass2', 'Confirm new password', 'type="password" autocomplete="new-password" maxlength="128"')}
+      <div class="acc-warn"><b>Save the new password somewhere safe.</b> It cannot be recovered if you lose it.</div>
+      <div class="set-actions"><button data-act="to-user">Back</button><button class="primary" data-act="password" id="accGo">Update password</button></div>${statusHtml}`;
+  } else if (accMode === 'delete') {
+    h = `<h3>Delete account</h3><p>This removes your account and its cloud copy for good. Your watchlist and addons stay on this device.</p>
+      ${field('accPass', 'Your password', 'type="password" autocomplete="current-password" maxlength="128"')}
+      <div class="set-actions"><button data-act="to-user">Back</button><button class="danger" data-act="delete" id="accGo">Delete forever</button></div>${statusHtml}`;
+  } else { // user
+    h = `<div class="acc-hero">${avHtml(ACC.avatar, ACC.username, 'big')}<h3>@${esc(ACC.username)}</h3>
+        <button class="acc-shuffle" data-act="shuffle" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>Shuffle avatar</button></div>
+      <label>Sync</label>
+      <div class="acc-sync"><span id="accSyncTxt">${esc(syncText())}</span><button data-act="sync" type="button">Sync now</button></div>
+      ${backupHtml()}
+      <label>Security</label>
+      <div class="acc-list">
+        <button data-act="to-password">Change password</button>
+        <button data-act="logout">Log out</button>
+        <button data-act="logout-all">Log out of all devices</button>
+        <button class="danger" data-act="to-delete">Delete account</button>
+      </div>
+      ${installHtml()}${statusHtml}`;
+  }
+  accViewEl.innerHTML = h;
+  const first = accViewEl.querySelector('#accUser, #accCur, #accPass');
+  if (first && accMode !== 'guest') setTimeout(() => first.focus({ preventScroll: true }), 50);
+}
+async function openAccount() {
+  accMode = ACC ? 'user' : 'guest';
+  renderAccount();
+  accOverlay.classList.add('open'); document.body.classList.add('lock');
+  if (!ACC && accAvail === null) {
+    try { await accApi('status', { method: 'GET', auth: false }); accAvail = true; } catch (_) { accAvail = false; }
+    if (accOverlay.classList.contains('open') && accMode === 'guest') renderAccount();
+  }
+  if (ACC) syncNow();
+}
+function closeAccount() { accOverlay.classList.remove('open'); if (!setOverlay.classList.contains('open')) document.body.classList.remove('lock'); }
+profileBtn.addEventListener('click', openAccount);
+document.getElementById('accClose').addEventListener('click', closeAccount);
+accOverlay.addEventListener('click', e => { if (e.target === accOverlay) closeAccount(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeAccount(); });
+
+const USER_RE = /^[a-z0-9_.-]{3,20}$/;
+const val = id => { const el = document.getElementById(id); return el ? el.value : ''; };
+function checkNewPassword(p, p2) {
+  if (p.length < 8) return 'The password needs at least 8 characters.';
+  if (p !== p2) return 'The two passwords do not match.';
+  return '';
+}
+async function busy(btn, fn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try { await fn(); } finally { if (btn.isConnected) btn.disabled = false; }
+}
+async function enterAccount(d) {
+  ACC = { username: d.username, token: d.token, avatar: AV_RE.test(d.avatar || '') ? d.avatar : '' };
+  saveAcc();
+  if (!ACC.avatar) { // an old account without an avatar gets one now
+    const av = await pickAvatar();
+    if (av) { ACC.avatar = av; saveAcc(); accApi('avatar', { body: { avatar: av } }).catch(() => {}); }
+  }
+  renderProfileBtn();
+  accMode = 'user'; renderAccount();
+  await syncNow();
+  accSay(SYNC.state === 'ok' ? 'You are in. Your watchlist and addons are synced.' : 'You are in. Sync will retry in a moment.', SYNC.state === 'ok' ? 'ok' : '');
+}
+let shuffleT;
+async function shuffleAvatar() {
+  const next = await pickAvatar(ACC.avatar);
+  if (!next) { accSay('No avatars are available right now.', 'err'); return; }
+  const before = ACC.avatar;
+  ACC.avatar = next; saveAcc(); renderProfileBtn();
+  const av = accViewEl.querySelector('.acc-hero .av');
+  if (av) av.outerHTML = avHtml(next, ACC.username, 'big');
+  clearTimeout(shuffleT); // save only the one the person stops on
+  shuffleT = setTimeout(async () => {
+    try { await accApi('avatar', { body: { avatar: ACC.avatar } }); accSay('Avatar saved to your account.', 'ok'); }
+    catch (e) { accSay('Could not save the avatar: ' + e.message, 'err'); }
+  }, 700);
+}
+const confirmTap = (btn, label) => {
+  if (btn.dataset.armed) return true;
+  const old = btn.textContent;
+  btn.dataset.armed = '1'; btn.textContent = label;
+  setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = old; } }, 4000);
+  return false;
+};
+accViewEl.addEventListener('click', e => {
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  const act = b.dataset.act;
+  const go = (mode) => { accMode = mode; renderAccount(); };
+  if (act === 'to-signup') return go('signup');
+  if (act === 'to-login') return go('login');
+  if (act === 'to-guest') return go(ACC ? 'user' : 'guest');
+  if (act === 'to-user') return go('user');
+  if (act === 'to-password') return go('password');
+  if (act === 'to-delete') return go('delete');
+  if (act === 'shuffle') return shuffleAvatar();
+  if (act === 'export') return exportBackup();
+  if (act === 'import') return dbFile.click();
+  if (act === 'install') {
+    if (!deferredInstall) return;
+    deferredInstall.prompt();
+    deferredInstall.userChoice.catch(() => {}).then(() => { deferredInstall = null; updateInstallBox(); });
+    return;
+  }
+  if (act === 'sync') return busy(b, async () => { const ok = await syncNow(); accSay(ok ? 'Synced.' : 'Could not sync: ' + SYNC.msg, ok ? 'ok' : 'err'); });
+  if (act === 'logout') { localLogout(); accMode = 'guest'; renderAccount(); accSay('Logged out. Your watchlist and addons stay on this device.', 'ok'); return; }
+  if (act === 'logout-all') {
+    if (!confirmTap(b, 'Tap again to confirm')) return;
+    return busy(b, async () => {
+      try { await accApi('logout-all'); } catch (er) { if (er.status !== 401) { accSay(er.message, 'err'); return; } }
+      localLogout(); accMode = 'guest'; renderAccount(); accSay('Logged out of every device.', 'ok');
+    });
+  }
+  if (act === 'signup') return busy(b, async () => {
+    const u = val('accUser').trim().toLowerCase(), p = val('accPass');
+    if (!USER_RE.test(u)) return accSay('Username: 3 to 20 characters, using letters, numbers, dot, underscore or dash.', 'err');
+    const bad = checkNewPassword(p, val('accPass2'));
+    if (bad) return accSay(bad, 'err');
+    accSay('Creating your account...');
+    try { await enterAccount(await accApi('signup', { auth: false, body: { username: u, password: p, avatar: await pickAvatar() } })); }
+    catch (er) { accSay(er.message, 'err'); }
+  });
+  if (act === 'login') return busy(b, async () => {
+    const u = val('accUser').trim().toLowerCase(), p = val('accPass');
+    if (!u || !p) return accSay('Enter your username and password.', 'err');
+    accSay('Logging in...');
+    try { await enterAccount(await accApi('login', { auth: false, body: { username: u, password: p } })); }
+    catch (er) { accSay(er.message, 'err'); }
+  });
+  if (act === 'password') return busy(b, async () => {
+    const bad = checkNewPassword(val('accPass'), val('accPass2'));
+    if (!val('accCur')) return accSay('Enter your current password.', 'err');
+    if (bad) return accSay(bad, 'err');
+    try {
+      const d = await accApi('password', { body: { current: val('accCur'), next: val('accPass') } });
+      if (d.token) { ACC.token = d.token; saveAcc(); } // the other devices were logged out; this one gets a fresh login
+      accMode = 'user'; renderAccount(); accSay('Password changed. Other devices were logged out.', 'ok');
+    } catch (er) { accSay(er.message, 'err'); }
+  });
+  if (act === 'delete') return busy(b, async () => {
+    if (!val('accPass')) return accSay('Enter your password to confirm.', 'err');
+    if (!confirmTap(b, 'Tap again to delete forever')) return;
+    try {
+      await accApi('delete', { body: { password: val('accPass') } });
+      localLogout(); accMode = 'guest'; renderAccount(); accSay('Your account was deleted. Your watchlist and addons stay on this device.', 'ok');
+    } catch (er) { accSay(er.message, 'err'); }
+  });
+});
+accViewEl.addEventListener('change', e => { if (e.target.id === 'accSaved') document.getElementById('accGo').disabled = !e.target.checked; });
+accViewEl.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.target.tagName !== 'INPUT' || e.target.type === 'checkbox') return;
+  const go = document.getElementById('accGo');
+  if (go && !go.disabled) go.click();
+});
+
+/* ---- local JSON backup: everything except the password ---- */
+function exportBackup() {
+  const list = readSaved(), pl = currentPlayer();
+  const data = { app: 'openstream', version: 3, exportedAt: new Date().toISOString(),
+    account: ACC ? { username: ACC.username, avatar: ACC.avatar || '' } : null,
+    settings: { playableOnly: ONLY_PLAYABLE, defaultPlayer: pl ? pl.id : null },
+    addons: ADDONS, watchlist: list };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  a.download = `openstream-backup-${ACC ? ACC.username : 'local'}-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  accSay(`Exported ${plural(ADDONS.length, 'addon')}, ${plural(list.length, 'title')} and your settings.`, 'ok');
+}
 // keep only known fields of an imported addon and re-validate its URL
 function sanitizeAddon(a) {
   if (!a || typeof a.base !== 'string') return null;
@@ -1934,33 +2336,26 @@ function sanitizeAddon(a) {
   if (!p) return null;
   const arr = v => Array.isArray(v) ? v.filter(x => typeof x === 'string').slice(0, 20) : null;
   const name = (typeof a.name === 'string' && a.name.trim()) ? a.name.trim() : hostOf(p.base);
-  return { name: name.slice(0, 60), base: p.base, query: p.query, types: arr(a.types), idPrefixes: arr(a.idPrefixes) };
+  return { name: name.slice(0, 60), base: p.base, query: p.query, types: arr(a.types), idPrefixes: arr(a.idPrefixes), addedAt: Number.isFinite(+a.addedAt) ? +a.addedAt : 0 };
 }
-const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
-document.getElementById('dbExport').addEventListener('click', () => {
-  const list = readSaved();
-  if (!ADDONS.length && !list.length) { setStatus('Nothing to export yet. Add an addon or save a title first.', 'err'); return; }
-  const blob = new Blob([JSON.stringify({ app: 'openstream', version: 2, exportedAt: new Date().toISOString(), addons: ADDONS, watchlist: list }, null, 2)], { type: 'application/json' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `openstream-database-${new Date().toISOString().slice(0, 10)}.json`;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-  setStatus(`Exported ${plural(ADDONS.length, 'addon')} and ${plural(list.length, 'title')}.`, 'ok');
-});
-document.getElementById('dbImport').addEventListener('click', () => dbFile.click());
+function normWatchItem(x) {
+  const str = v => (typeof v === 'string' || typeof v === 'number') ? String(v).slice(0, 500) : '';
+  if (!x || typeof x.id !== 'string' || !/^[\w:.-]+$/.test(x.id) || (x.type !== 'movie' && x.type !== 'series')) return null;
+  return { id: x.id, type: x.type, name: str(x.name), poster: /^https?:\/\//i.test(x.poster || '') ? str(x.poster) : '', year: str(x.year), rating: str(x.rating), savedAt: str(x.savedAt) || new Date().toISOString() };
+}
 dbFile.addEventListener('change', async () => {
   const f = dbFile.files[0];
   dbFile.value = '';
   if (!f) return;
-  if (f.size > 2e6) { setStatus('That file is too large to be a database backup.', 'err'); return; }
+  if (f.size > 2e6) { accSay('That file is too large to be an OpenStream backup.', 'err'); return; }
   try {
     const data = JSON.parse(await f.text());
     const wl = Array.isArray(data) ? data : (data && data.watchlist); // old watchlist-only backups still work
     const ad = (data && !Array.isArray(data)) ? data.addons : undefined;
-    if (!Array.isArray(wl) && !Array.isArray(ad)) throw new Error('bad format');
+    const st = (data && !Array.isArray(data) && data.settings && typeof data.settings === 'object') ? data.settings : null;
+    if (!Array.isArray(wl) && !Array.isArray(ad) && !st) throw new Error('bad format');
     let addedA = 0, addedW = 0, dup = 0, bad = 0;
-    // addons
+    SYNC_APPLYING = true; // one sync after the import, not one per step
     const haveA = new Set(ADDONS.map(a => a.base + (a.query || '')));
     (Array.isArray(ad) ? ad : []).forEach(x => {
       const a = sanitizeAddon(x);
@@ -1968,46 +2363,46 @@ dbFile.addEventListener('change', async () => {
       const k = a.base + a.query;
       if (haveA.has(k)) { dup++; return; }
       haveA.add(k);
+      a.addedAt = Date.now();
+      clearDeleted('a|' + k);
       ADDONS.push(a);
       addedA++;
     });
     if (addedA) { saveAddons(); renderAddonList(); refreshStreams(); }
-    // watchlist
-    const str = v => (typeof v === 'string' || typeof v === 'number') ? String(v).slice(0, 500) : '';
     const have = readSaved();
     const keys = new Set(have.map(s => s.type + ':' + s.id));
     (Array.isArray(wl) ? wl : []).forEach(x => {
-      if (!x || typeof x.id !== 'string' || !/^[\w:.-]+$/.test(x.id) || (x.type !== 'movie' && x.type !== 'series')) { bad++; return; }
-      if (keys.has(x.type + ':' + x.id)) { dup++; return; }
-      keys.add(x.type + ':' + x.id);
-      have.push({ id: x.id, type: x.type, name: str(x.name), poster: /^https?:\/\//i.test(x.poster || '') ? str(x.poster) : '', year: str(x.year), rating: str(x.rating), savedAt: str(x.savedAt) || new Date().toISOString() });
+      const it = normWatchItem(x);
+      if (!it) { bad++; return; }
+      if (keys.has(it.type + ':' + it.id)) { dup++; return; }
+      keys.add(it.type + ':' + it.id);
+      clearDeleted('w|' + it.type + ':' + it.id);
+      have.push(it);
       addedW++;
     });
     if (addedW) {
-      if (!writeSaved(have)) { setStatus('Could not save the watchlist: browser storage is full or blocked.', 'err'); return; }
+      if (!writeSaved(have)) { SYNC_APPLYING = false; accSay('Could not save the watchlist: browser storage is full or blocked.', 'err'); return; }
       loadSaved();
     }
-    setStatus(`Imported ${plural(addedA, 'addon')} and ${plural(addedW, 'title')}` + (dup ? `, ${dup} already here` : '') + (bad ? `, ${bad} invalid skipped` : '') + '.', (addedA || addedW) ? 'ok' : '');
-  } catch (_) { setStatus('That file is not a valid OpenStream database backup.', 'err'); }
+    let setBits = 0;
+    if (st && typeof st.playableOnly === 'boolean') { ONLY_PLAYABLE = st.playableOnly; try { localStorage.setItem(PLAYABLE_KEY, ONLY_PLAYABLE ? '1' : '0'); } catch (_) {} syncPlayableSwitch(); setBits++; }
+    if (st && typeof st.defaultPlayer === 'string' && PLAYERS.some(p => p.id === st.defaultPlayer)) { try { localStorage.setItem(PLAYER_KEY, st.defaultPlayer); } catch (_) {} syncPlayerSelect(); setBits++; }
+    if (setBits) { try { localStorage.setItem(SETTINGS_AT_KEY, String(Date.now())); } catch (_) {} }
+    SYNC_APPLYING = false;
+    if (addedA || addedW || setBits) scheduleSync();
+    const from = data && data.account && typeof data.account.username === 'string' ? ` from @${data.account.username.slice(0, 20)}` : '';
+    accSay(`Imported${from}: ${plural(addedA, 'addon')}, ${plural(addedW, 'title')}` + (setBits ? ' and settings' : '') + (dup ? `, ${dup} already here` : '') + (bad ? `, ${bad} invalid skipped` : '') + '.', (addedA || addedW || setBits) ? 'ok' : '');
+  } catch (_) { SYNC_APPLYING = false; accSay('That file is not a valid OpenStream backup.', 'err'); }
 });
+renderProfileBtn();
 
 /* ---------- Install as app (PWA) ---------- */
 let deferredInstall = null;
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; });
 window.addEventListener('appinstalled', () => { deferredInstall = null; updateInstallBox(); });
-function updateInstallBox() {
-  installBox.style.display = isStandalone() ? 'none' : '';
-  installBtn.style.display = deferredInstall ? '' : 'none';
-  installHint.textContent = deferredInstall ? '' : (IS_IOS ? 'To install: tap Share, then "Add to Home Screen".' : 'To install: open your browser menu, then choose "Install app" or "Add to Home screen".');
-}
-installBtn.addEventListener('click', async () => {
-  if (!deferredInstall) return;
-  deferredInstall.prompt();
-  try { await deferredInstall.userChoice; } catch (_) {}
-  deferredInstall = null;
-  updateInstallBox();
-});
+function updateInstallBox() { const box = document.getElementById('installBox'); if (box) box.outerHTML = installHtml(); }
+
 function drawIcon(size) {
   const c = document.createElement('canvas');
   c.width = c.height = size;
@@ -2047,6 +2442,7 @@ document.addEventListener('error', e => {
 
 loadSaved();
 router();
+if (ACC) syncNow();
 onNav.k = location.pathname + location.search + location.hash;
 // the old local title index is gone: free the space it used on this device
 try { indexedDB.deleteDatabase('openstream_local'); } catch (_) {}
