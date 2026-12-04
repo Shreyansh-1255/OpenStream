@@ -2160,7 +2160,7 @@ function renderAccount() {
     h = `<div class="acc-hero">${avHtml(ACC.avatar, ACC.username, 'big')}<h3>@${esc(ACC.username)}</h3></div>
       <label for="accPic">Profile picture</label>
       <input id="accPic" type="url" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="500" placeholder="Paste a link to an image (https://...)" value="${esc(ACC.avatar || '')}">
-      <div class="set-actions tight"><button data-act="pic-save" id="accPicSave">Save picture</button><button data-act="pic-remove"${ACC.avatar ? '' : ' disabled'}>Remove</button></div>
+      <div class="set-actions acc-pic-actions"><button data-act="pic-save" id="accPicSave">Save picture</button><button data-act="pic-remove"${ACC.avatar ? '' : ' disabled'}>Remove</button></div>
       <div class="s-note">Use a direct link to an image, starting with https. Only the link is saved, not the image.</div>
       <label>Sync</label>
       <div class="acc-sync"><span id="accSyncTxt">${esc(syncText())}</span><button data-act="sync" type="button">Sync now</button></div>
@@ -2414,7 +2414,8 @@ function adoptLegacy(l) {
 }
 const clearLegacy = () => LEGACY_KEYS.forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
 
-function gateShow(html) { gateEl.hidden = false; document.body.classList.add('lock'); if (html != null) gateViewEl.innerHTML = html; }
+function gateShow(html) { gateEl.hidden = false; gateEl.classList.remove('quiet'); document.body.classList.add('lock'); if (html != null) gateViewEl.innerHTML = html; }
+function gateQuiet() { gateEl.hidden = false; gateEl.classList.add('quiet'); document.body.classList.add('lock'); } // just the page background, nothing written on it
 function gateHide() { gateEl.hidden = true; document.body.classList.remove('lock'); }
 function gateNotice(title, text, retry) {
   gateShow(`${GATE_BRAND}<h3>${esc(title)}</h3><p>${esc(text)}</p>` + (retry ? '<div class="set-actions"><button class="primary" data-act="retry">Try again</button></div>' : ''));
@@ -2432,18 +2433,16 @@ async function boot() {
   if (boot.busy) return;
   boot.busy = true;
   try {
-    if (!ACC) { // not logged in: the entrance page
-      gateNotice('OpenStream', 'Loading...');
-      try { await accApi('status', { method: 'GET', auth: false }); }
-      catch (e) { gateNotice('OpenStream is not available right now', e.message, true); return; }
+    if (!ACC) { // not logged in: the entrance page, shown at once
       if (accMode !== 'signup') accMode = 'login';
       gateShow(); renderAccount();
       let flash = '';
       try { flash = sessionStorage.getItem('os_flash') || ''; sessionStorage.removeItem('os_flash'); } catch (_) {}
       if (flash) accSay(flash, 'ok');
+      accApi('status', { method: 'GET', auth: false }).catch(e => { if (!ACC) gateNotice('OpenStream is not available right now', e.message, true); }); // only speaks up when accounts are down
       return;
     }
-    gateNotice('Loading your account', 'One moment...');
+    gateQuiet(); // logged in: load the account silently, the app opens as soon as it is ready
     const legacy = readLegacy();
     if (legacy) adoptLegacy(legacy);
     const ok = await syncNow();
