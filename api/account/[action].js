@@ -96,7 +96,17 @@ function cleanData(d) {
     if (/^[wa]\|.{1,600}$/.test(k) && Number.isFinite(+v) && +v > 0) deleted[k] = +v;
   });
   const s = d.settings && typeof d.settings === 'object' ? d.settings : {};
-  return { watchlist, addons, deleted, settings: { playableOnly: typeof s.playableOnly === 'boolean' ? s.playableOnly : true }, settingsAt: Number.isFinite(+d.settingsAt) ? +d.settingsAt : 0 };
+  const player = {}; // chosen player per kind of device, e.g. { android: 'mpv', ios: 'outplayer' }
+  Object.entries(s.player && typeof s.player === 'object' ? s.player : {}).slice(0, 5).forEach(([k, v]) => {
+    if (/^[a-z]{2,10}$/.test(k) && typeof v === 'string' && /^[a-z0-9_-]{1,20}$/.test(v)) player[k] = v;
+  });
+  const recent = (Array.isArray(d.recent) ? d.recent : []).filter(x => typeof x === 'string' && x.trim()).slice(0, 10).map(x => x.slice(0, 100));
+  return {
+    watchlist, addons, deleted,
+    settings: { playableOnly: typeof s.playableOnly === 'boolean' ? s.playableOnly : true, player },
+    settingsAt: Number.isFinite(+d.settingsAt) ? +d.settingsAt : 0,
+    recent, recentAt: Number.isFinite(+d.recentAt) ? +d.recentAt : 0,
+  };
 }
 
 // compare-and-set: write only if the stored version is still the one the client started from
