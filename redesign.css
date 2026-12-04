@@ -264,6 +264,9 @@ html{touch-action:pan-x pan-y}
 .gate-box{max-height:none;overflow:visible}
 .gate-brand{font:700 30px var(--serif,'Fraunces',serif);text-align:center;margin:2px 0 16px;color:var(--text)}
 .gate-box h3{font-size:17px}
-.gate-loading{color:var(--muted);text-align:center;margin:8px 0 4px}
+.gate.quiet .gate-box{display:none}
 .gate-switch{margin:14px 0 2px;text-align:center;font-size:13px;color:var(--muted)}
 .linkbtn{background:none;border:0;padding:0;font:inherit;font-weight:600;color:var(--gold);text-decoration:underline;cursor:pointer}
+
+/* picture field: the buttons sit below it with a gap */
+.set-actions.acc-pic-actions{margin-top:8px}
