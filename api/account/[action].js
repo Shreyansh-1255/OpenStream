@@ -9,7 +9,13 @@ const RTOK = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOK
 const SECRET = process.env.ACCOUNT_SECRET || '';
 
 const USER_RE = /^[a-z0-9_.-]{3,20}$/;
-const AV_RE = /^https:\/\/cdn\.ipaslogo\.com\/logos\/[\w.-]+\.(png|webp|jpe?g)$/i;
+// a profile picture is just a link (https, no login inside it, no spaces); '' means "no picture"
+function cleanAvatar(v) {
+  v = String(v == null ? '' : v).trim();
+  if (!v || v.length > 500 || /\s/.test(v)) return '';
+  try { const u = new URL(v); return u.protocol === 'https:' && !u.username && !u.password && u.hostname.includes('.') && u.href.length <= 500 ? u.href : ''; }
+  catch (_) { return ''; }
+}
 const TOKEN_DAYS = 90;
 const MAX_DATA_BYTES = 200 * 1024;
 
@@ -131,7 +137,7 @@ module.exports = async (req, res) => {
       if (!(await allow('rl:signup:' + ip, 8, 3600))) return fail(429, 'Too many new accounts from this network. Try again in an hour.');
       const made = await redis('HSETNX', 'user:' + u, 'pw', await hashPassword(p));
       if (Number(made) !== 1) return fail(409, 'That username is taken. Try another one.');
-      const avatar = AV_RE.test(body.avatar || '') ? body.avatar : '';
+      const avatar = cleanAvatar(body.avatar);
       await redis('HSET', 'user:' + u, 'avatar', avatar, 'version', 0, 'tv', 1, 'created', Date.now(), 'data', '');
       return send(200, { token: signToken(u, 1), username: u, avatar });
     }
@@ -170,9 +176,10 @@ module.exports = async (req, res) => {
       return send(200, { version: ver });
     }
     if (action === 'avatar') {
-      if (!AV_RE.test(body.avatar || '')) return fail(400, 'That avatar is not allowed.');
-      await redis('HSET', key, 'avatar', body.avatar);
-      return send(200, { avatar: body.avatar });
+      const av = cleanAvatar(body.avatar);
+      if (body.avatar !== '' && !av) return fail(400, 'That picture link is not valid. It must start with https://');
+      await redis('HSET', key, 'avatar', av);
+      return send(200, { avatar: av });
     }
     if (action === 'password') {
       if (!(await allow('rl:pw:' + tok.u, 10, 600))) return fail(429, 'Too many tries. Wait a few minutes and try again.');
