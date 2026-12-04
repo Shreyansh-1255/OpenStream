@@ -1971,35 +1971,27 @@ let accMode = 'guest';   // guest | signup | login | user | password | delete
 let accAvail = null;     // null = not checked yet, true / false = answer of /api/account/status
 const SYNC = { state: 'idle', at: 0, msg: '' };
 
-/* ---- avatars: the pool is /avatars.json (a list of image URLs); only the URL is stored in the account ---- */
-const AV_RE = /^https:\/\/cdn\.ipaslogo\.com\/logos\/[\w.-]+\.(png|webp|jpe?g)$/i;
-let AVATARS = null;
-async function loadAvatars() {
-  if (AVATARS) return AVATARS;
+/* ---- profile picture: a link the person pastes. Only the link is stored, never the image ---- */
+function cleanAvatarUrl(v) {
+  v = String(v == null ? '' : v).trim();
+  if (!v || v.length > 500 || /\s/.test(v)) return '';
   try {
-    const r = await fetch('/avatars.json', { cache: 'no-cache' });
-    const a = await r.json();
-    AVATARS = Array.isArray(a) ? [...new Set(a.filter(u => typeof u === 'string' && AV_RE.test(u)))] : [];
-  } catch (_) { AVATARS = []; }
-  return AVATARS;
+    const u = new URL(v);
+    return u.protocol === 'https:' && !u.username && !u.password && u.hostname.includes('.') && u.href.length <= 500 ? u.href : '';
+  } catch (_) { return ''; }
 }
-async function pickAvatar(exclude) {
-  const all = await loadAvatars();
-  const pool = all.filter(u => u !== exclude);
-  const from = pool.length ? pool : all;
-  return from.length ? from[Math.floor(Math.random() * from.length)] : '';
-}
+// does the link really open as a picture?
+const imageLoads = url => new Promise(ok => {
+  if (typeof Image === 'undefined') return ok(true);
+  const im = new Image(); const t = setTimeout(() => ok(false), 8000);
+  im.onload = () => { clearTimeout(t); ok(true); };
+  im.onerror = () => { clearTimeout(t); ok(false); };
+  im.referrerPolicy = 'no-referrer'; im.src = url;
+});
 const avHtml = (url, name, cls) => `<span class="av ${cls || ''}" data-i="${esc(String(name || '').trim().charAt(0).toUpperCase())}">${url ? `<img src="${esc(url)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}</span>`;
 const PERSON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg>';
 
-function renderProfileBtn() {
-  const img = profileBtn.querySelector('.pi-avatar'), ic = profileBtn.querySelector('.pi-icon');
-  const show = !!(ACC && ACC.avatar && AV_RE.test(ACC.avatar));
-  img.onerror = () => { img.hidden = true; ic.style.display = ''; };
-  img.hidden = !show;
-  ic.style.display = show ? 'none' : '';
-  if (show) img.src = ACC.avatar;
-  profileBtn.classList.toggle('has-av', show);
+function renderProfileBtn() { // the header button is always the plain person icon, whoever is logged in
   profileBtn.setAttribute('aria-label', ACC ? 'Account: ' + ACC.username : 'Account');
 }
 
@@ -2096,7 +2088,7 @@ async function syncNow() {
   try {
     for (let i = 0; i < 3; i++) {
       const cloud = await accApi('data', { method: 'GET' });
-      if (cloud.avatar && AV_RE.test(cloud.avatar) && cloud.avatar !== ACC.avatar) { ACC.avatar = cloud.avatar; saveAcc(); renderProfileBtn(); }
+      if (typeof cloud.avatar === 'string' && cleanAvatarUrl(cloud.avatar) !== (ACC.avatar || '')) { ACC.avatar = cleanAvatarUrl(cloud.avatar); saveAcc(); showAvatar(); }
       const merged = mergeData(localData(), cloud.data);
       applyMerged(merged);
       if (cloud.data && canon(cloud.data) === canon(merged)) { ok = true; break; }
@@ -2118,9 +2110,9 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && AC
 /* ---- the popup ---- */
 function accSay(msg, cls) { const el = document.getElementById('accStatus'); if (el) { el.textContent = msg || ''; el.className = 'set-status ' + (cls || ''); } }
 const statusHtml = '<div class="set-status" id="accStatus" role="status"></div>';
-const backupHtml = () => `<label>Backup</label>
+const backupHtml = () => `<label>Local backup</label>
   <div class="set-actions tight"><button data-act="export">Export backup</button><button data-act="import">Import backup</button></div>
-  <div class="s-note">A JSON file with your watchlist, addons and settings${ACC ? ', plus your username' : ''}. Addon URLs can contain private keys, so keep the file to yourself. Your password is never in it.</div>`;
+  <div class="s-note">A JSON file with your watchlist and addons, saved on this device. Addon URLs can contain private keys, so keep the file to yourself.</div>`;
 function installHtml() {
   if (isStandalone()) return '<div id="installBox"></div>';
   return `<div id="installBox"><label>App</label>${deferredInstall ? '<div class="set-actions tight"><button data-act="install">Install OpenStream</button></div>' : ''}<div class="s-note">${deferredInstall ? '' : (IS_IOS ? 'To install: tap Share, then "Add to Home Screen".' : 'To install: open your browser menu, then choose "Install app" or "Add to Home screen".')}</div></div>`;
@@ -2134,7 +2126,7 @@ function renderAccount() {
       <ul class="acc-perks">
         <li><b>The same watchlist everywhere.</b> Open OpenStream on any phone or PC and your saved titles and addons are there.</li>
         <li><b>A cloud backup.</b> Clearing your browser or changing phones will not wipe them.</li>
-        <li><b>Your own avatar.</b> You get a random one and can shuffle until you like it.</li>
+        <li><b>Your own profile picture.</b> Paste a link to any image and it follows your account.</li>
         <li><b>No email needed.</b> Just a username and a password.</li>
       </ul>`
       + (accAvail === false ? '<div class="s-note err">Accounts are not available right now. The app works as usual, and you can still make a backup below.</div>'
@@ -2165,8 +2157,11 @@ function renderAccount() {
       ${field('accPass', 'Your password', 'type="password" autocomplete="current-password" maxlength="128"')}
       <div class="set-actions"><button data-act="to-user">Back</button><button class="danger" data-act="delete" id="accGo">Delete forever</button></div>${statusHtml}`;
   } else { // user
-    h = `<div class="acc-hero">${avHtml(ACC.avatar, ACC.username, 'big')}<h3>@${esc(ACC.username)}</h3>
-        <button class="acc-shuffle" data-act="shuffle" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>Shuffle avatar</button></div>
+    h = `<div class="acc-hero">${avHtml(ACC.avatar, ACC.username, 'big')}<h3>@${esc(ACC.username)}</h3></div>
+      <label for="accPic">Profile picture</label>
+      <input id="accPic" type="url" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="500" placeholder="Paste a link to an image (https://...)" value="${esc(ACC.avatar || '')}">
+      <div class="set-actions tight"><button data-act="pic-save" id="accPicSave">Save picture</button><button data-act="pic-remove"${ACC.avatar ? '' : ' disabled'}>Remove</button></div>
+      <div class="s-note">Use a direct link to an image, starting with https. Only the link is saved, not the image.</div>
       <label>Sync</label>
       <div class="acc-sync"><span id="accSyncTxt">${esc(syncText())}</span><button data-act="sync" type="button">Sync now</button></div>
       ${backupHtml()}
@@ -2212,30 +2207,32 @@ async function busy(btn, fn) {
   try { await fn(); } finally { if (btn.isConnected) btn.disabled = false; }
 }
 async function enterAccount(d) {
-  ACC = { username: d.username, token: d.token, avatar: AV_RE.test(d.avatar || '') ? d.avatar : '' };
+  ACC = { username: d.username, token: d.token, avatar: cleanAvatarUrl(d.avatar) };
   saveAcc();
-  if (!ACC.avatar) { // an old account without an avatar gets one now
-    const av = await pickAvatar();
-    if (av) { ACC.avatar = av; saveAcc(); accApi('avatar', { body: { avatar: av } }).catch(() => {}); }
-  }
   renderProfileBtn();
   accMode = 'user'; renderAccount();
   await syncNow();
   accSay(SYNC.state === 'ok' ? 'You are in. Your watchlist and addons are synced.' : 'You are in. Sync will retry in a moment.', SYNC.state === 'ok' ? 'ok' : '');
 }
-let shuffleT;
-async function shuffleAvatar() {
-  const next = await pickAvatar(ACC.avatar);
-  if (!next) { accSay('No avatars are available right now.', 'err'); return; }
-  const before = ACC.avatar;
-  ACC.avatar = next; saveAcc(); renderProfileBtn();
+function showAvatar() { // redraw the big picture in the popup
   const av = accViewEl.querySelector('.acc-hero .av');
-  if (av) av.outerHTML = avHtml(next, ACC.username, 'big');
-  clearTimeout(shuffleT); // save only the one the person stops on
-  shuffleT = setTimeout(async () => {
-    try { await accApi('avatar', { body: { avatar: ACC.avatar } }); accSay('Avatar saved to your account.', 'ok'); }
-    catch (e) { accSay('Could not save the avatar: ' + e.message, 'err'); }
-  }, 700);
+  if (av && ACC) av.outerHTML = avHtml(ACC.avatar, ACC.username, 'big');
+}
+async function saveProfilePic(raw) {
+  const url = cleanAvatarUrl(raw);
+  if (!url) return accSay('Paste a full image link that starts with https://', 'err');
+  accSay('Checking the picture...');
+  if (!(await imageLoads(url))) return accSay('That link does not open as a picture. Check it and try again.', 'err');
+  try {
+    await accApi('avatar', { body: { avatar: url } });
+    ACC.avatar = url; saveAcc(); renderAccount(); accSay('Profile picture saved to your account.', 'ok');
+  } catch (er) { accSay(er.message, 'err'); }
+}
+async function removeProfilePic() {
+  try {
+    await accApi('avatar', { body: { avatar: '' } });
+    ACC.avatar = ''; saveAcc(); renderAccount(); accSay('Profile picture removed.', 'ok');
+  } catch (er) { accSay(er.message, 'err'); }
 }
 const confirmTap = (btn, label) => {
   if (btn.dataset.armed) return true;
@@ -2255,7 +2252,8 @@ accViewEl.addEventListener('click', e => {
   if (act === 'to-user') return go('user');
   if (act === 'to-password') return go('password');
   if (act === 'to-delete') return go('delete');
-  if (act === 'shuffle') return shuffleAvatar();
+  if (act === 'pic-save') return busy(b, () => saveProfilePic(val('accPic')));
+  if (act === 'pic-remove') return busy(b, removeProfilePic);
   if (act === 'export') return exportBackup();
   if (act === 'import') return dbFile.click();
   if (act === 'install') {
@@ -2265,7 +2263,7 @@ accViewEl.addEventListener('click', e => {
     return;
   }
   if (act === 'sync') return busy(b, async () => { const ok = await syncNow(); accSay(ok ? 'Synced.' : 'Could not sync: ' + SYNC.msg, ok ? 'ok' : 'err'); });
-  if (act === 'logout') { localLogout(); accMode = 'guest'; renderAccount(); accSay('Logged out. Your watchlist and addons stay on this device.', 'ok'); return; }
+  if (act === 'logout') { if (!confirmTap(b, 'Tap again to log out')) return; localLogout(); accMode = 'guest'; renderAccount(); accSay('Logged out. Your watchlist and addons stay on this device.', 'ok'); return; }
   if (act === 'logout-all') {
     if (!confirmTap(b, 'Tap again to confirm')) return;
     return busy(b, async () => {
@@ -2279,7 +2277,7 @@ accViewEl.addEventListener('click', e => {
     const bad = checkNewPassword(p, val('accPass2'));
     if (bad) return accSay(bad, 'err');
     accSay('Creating your account...');
-    try { await enterAccount(await accApi('signup', { auth: false, body: { username: u, password: p, avatar: await pickAvatar() } })); }
+    try { await enterAccount(await accApi('signup', { auth: false, body: { username: u, password: p } })); }
     catch (er) { accSay(er.message, 'err'); }
   });
   if (act === 'login') return busy(b, async () => {
@@ -2311,23 +2309,20 @@ accViewEl.addEventListener('click', e => {
 accViewEl.addEventListener('change', e => { if (e.target.id === 'accSaved') document.getElementById('accGo').disabled = !e.target.checked; });
 accViewEl.addEventListener('keydown', e => {
   if (e.key !== 'Enter' || e.target.tagName !== 'INPUT' || e.target.type === 'checkbox') return;
-  const go = document.getElementById('accGo');
+  const go = document.getElementById(e.target.id === 'accPic' ? 'accPicSave' : 'accGo');
   if (go && !go.disabled) go.click();
 });
 
 /* ---- local JSON backup: everything except the password ---- */
 function exportBackup() {
-  const list = readSaved(), pl = currentPlayer();
-  const data = { app: 'openstream', version: 3, exportedAt: new Date().toISOString(),
-    account: ACC ? { username: ACC.username, avatar: ACC.avatar || '' } : null,
-    settings: { playableOnly: ONLY_PLAYABLE, defaultPlayer: pl ? pl.id : null },
-    addons: ADDONS, watchlist: list };
+  const list = readSaved();
+  const data = { app: 'openstream', version: 3, exportedAt: new Date().toISOString(), addons: ADDONS, watchlist: list };
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-  a.download = `openstream-backup-${ACC ? ACC.username : 'local'}-${new Date().toISOString().slice(0, 10)}.json`;
+  a.download = `openstream-local-backup-${new Date().toISOString().slice(0, 10)}.json`;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-  accSay(`Exported ${plural(ADDONS.length, 'addon')}, ${plural(list.length, 'title')} and your settings.`, 'ok');
+  accSay(`Exported ${plural(ADDONS.length, 'addon')} and ${plural(list.length, 'title')}.`, 'ok');
 }
 // keep only known fields of an imported addon and re-validate its URL
 function sanitizeAddon(a) {
@@ -2352,8 +2347,7 @@ dbFile.addEventListener('change', async () => {
     const data = JSON.parse(await f.text());
     const wl = Array.isArray(data) ? data : (data && data.watchlist); // old watchlist-only backups still work
     const ad = (data && !Array.isArray(data)) ? data.addons : undefined;
-    const st = (data && !Array.isArray(data) && data.settings && typeof data.settings === 'object') ? data.settings : null;
-    if (!Array.isArray(wl) && !Array.isArray(ad) && !st) throw new Error('bad format');
+    if (!Array.isArray(wl) && !Array.isArray(ad)) throw new Error('bad format');
     let addedA = 0, addedW = 0, dup = 0, bad = 0;
     SYNC_APPLYING = true; // one sync after the import, not one per step
     const haveA = new Set(ADDONS.map(a => a.base + (a.query || '')));
@@ -2384,14 +2378,9 @@ dbFile.addEventListener('change', async () => {
       if (!writeSaved(have)) { SYNC_APPLYING = false; accSay('Could not save the watchlist: browser storage is full or blocked.', 'err'); return; }
       loadSaved();
     }
-    let setBits = 0;
-    if (st && typeof st.playableOnly === 'boolean') { ONLY_PLAYABLE = st.playableOnly; try { localStorage.setItem(PLAYABLE_KEY, ONLY_PLAYABLE ? '1' : '0'); } catch (_) {} syncPlayableSwitch(); setBits++; }
-    if (st && typeof st.defaultPlayer === 'string' && PLAYERS.some(p => p.id === st.defaultPlayer)) { try { localStorage.setItem(PLAYER_KEY, st.defaultPlayer); } catch (_) {} syncPlayerSelect(); setBits++; }
-    if (setBits) { try { localStorage.setItem(SETTINGS_AT_KEY, String(Date.now())); } catch (_) {} }
     SYNC_APPLYING = false;
-    if (addedA || addedW || setBits) scheduleSync();
-    const from = data && data.account && typeof data.account.username === 'string' ? ` from @${data.account.username.slice(0, 20)}` : '';
-    accSay(`Imported${from}: ${plural(addedA, 'addon')}, ${plural(addedW, 'title')}` + (setBits ? ' and settings' : '') + (dup ? `, ${dup} already here` : '') + (bad ? `, ${bad} invalid skipped` : '') + '.', (addedA || addedW || setBits) ? 'ok' : '');
+    if (addedA || addedW) scheduleSync();
+    accSay(`Imported ${plural(addedA, 'addon')} and ${plural(addedW, 'title')}` + (dup ? `, ${dup} already here` : '') + (bad ? `, ${bad} invalid skipped` : '') + '.', (addedA || addedW) ? 'ok' : '');
   } catch (_) { SYNC_APPLYING = false; accSay('That file is not a valid OpenStream backup.', 'err'); }
 });
 renderProfileBtn();
