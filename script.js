@@ -2,7 +2,7 @@
    OpenStream - single-file build
    - No Node/Express backend needed. Talks to the Nuvio Catalog addon (catalog.nuvio.tv) and IMDb search
      directly from the browser.
-   - Watchlist is stored in localStorage (server used to write it to
+   - Watchlist lives in the user's account (cloud); this file only keeps it in memory (server used to write it to
      data/saved.json on disk; a static HTML file can't write to disk,
      so localStorage replaces that).
    - Clicking a movie's banner/Play button, or an episode row on a series
@@ -14,10 +14,7 @@ const CATALOG_BASE = 'https://catalog.nuvio.tv'; // Nuvio Catalog addon (TMDB): 
 /* ---------- device, players and account state (declared early: the rest of the file calls into it) ---------- */
 const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const IS_ANDROID = /Android/i.test(navigator.userAgent);
-const PLAYER_KEY = 'openstream_player';
 const ACC_KEY = 'openstream_account';
-const DELETED_KEY = 'openstream_deleted';
-const SETTINGS_AT_KEY = 'openstream_settings_at';
 const STORE_PLAY = 'https://play.google.com/store/apps/details?id=';
 const andIntent = pkg => (u, scheme, rest) => `intent://${rest}#Intent;package=${pkg};type=video/any;scheme=${scheme};end`;
 // external players this device can open; the first one is the default
@@ -30,24 +27,29 @@ const PLAYERS = IS_IOS ? [
   { id: 'vlc', name: 'VLC', store: STORE_PLAY + 'org.videolan.vlc', href: andIntent('org.videolan.vlc') },
   { id: 'mx', name: 'MX Player', store: STORE_PLAY + 'com.mxtech.videoplayer.ad', href: andIntent('com.mxtech.videoplayer.ad') },
 ] : [];
+const PLATFORM = IS_IOS ? 'ios' : IS_ANDROID ? 'android' : 'other';
+// Everything below lives in memory and in the account (cloud). Only the login itself is kept on the device.
+let PLAYER_PREF = {};   // chosen player per kind of device, e.g. { android: 'mpv', ios: 'outplayer' }
+let SETTINGS_AT = 0;    // when the settings were last changed (the newest copy wins when devices differ)
+let RECENT = [], RECENT_AT = 0; // recent searches
+let WATCH = [];         // watchlist
+let DELETED = {};       // removal notes
+let APP_STARTED = false;
 function currentPlayer() {
-  let id = null; try { id = localStorage.getItem(PLAYER_KEY); } catch (_) {}
-  return PLAYERS.find(p => p.id === id) || PLAYERS[0] || null;
+  return PLAYERS.find(p => p.id === PLAYER_PREF[PLATFORM]) || PLAYERS[0] || null;
 }
 let ACC = null; // the logged-in account on this device: { username, token, avatar }, or null
 try { const a = JSON.parse(localStorage.getItem(ACC_KEY)); if (a && typeof a.username === 'string' && typeof a.token === 'string') ACC = a; } catch (_) {}
 const saveAcc = () => { try { ACC ? localStorage.setItem(ACC_KEY, JSON.stringify(ACC)) : localStorage.removeItem(ACC_KEY); } catch (_) {} };
 let SYNC_APPLYING = false; // true while a sync writes into local storage (so that write does not start another sync)
 // "deleted" notes (key -> time) let a removal travel to the other devices instead of the item coming back
-const readDeleted = () => { try { const d = JSON.parse(localStorage.getItem(DELETED_KEY)); return d && typeof d === 'object' && !Array.isArray(d) ? d : {}; } catch (_) { return {}; } };
-const writeDeleted = d => { try { localStorage.setItem(DELETED_KEY, JSON.stringify(d)); } catch (_) {} };
+const readDeleted = () => ({ ...DELETED });
+const writeDeleted = d => { DELETED = d; };
 function markDeleted(k) { const d = readDeleted(); d[k] = Date.now(); writeDeleted(d); scheduleSync(); }
 function clearDeleted(k) { const d = readDeleted(); if (k in d) { delete d[k]; writeDeleted(d); } }
-function touchSettings() { try { localStorage.setItem(SETTINGS_AT_KEY, String(Date.now())); } catch (_) {} scheduleSync(); }
+function touchSettings() { SETTINGS_AT = Date.now(); scheduleSync(); }
 
 // Stream addons are user-configurable (Settings -> gear icon). No addon is bundled.
-const ADDONS_KEY = 'openstream_addons';
-const LEGACY_ADDON_KEY = 'openstream_addon';
 function parseAddonUrl(raw) {
   const s = (raw || '').trim().replace(/^stremio:\/\//i, 'https://');
   if (!/^https?:\/\//i.test(s)) return null;
@@ -56,26 +58,9 @@ function parseAddonUrl(raw) {
   return { base: u.origin + path, query: u.search };
 }
 function hostOf(u) { try { return new URL(u).host; } catch (_) { return u; } }
-function loadAddons() {
-  try {
-    const raw = localStorage.getItem(ADDONS_KEY);
-    if (raw) { const a = JSON.parse(raw); return Array.isArray(a) ? a.filter(x => x && typeof x.base === 'string') : []; }
-    const old = localStorage.getItem(LEGACY_ADDON_KEY);
-    const p = old && parseAddonUrl(old);
-    if (p) {
-      const list = [{ name: hostOf(p.base), base: p.base, query: p.query }];
-      localStorage.setItem(ADDONS_KEY, JSON.stringify(list));
-      localStorage.removeItem(LEGACY_ADDON_KEY);
-      return list;
-    }
-  } catch (_) {}
-  return [];
-}
-let ADDONS = loadAddons();
-const PLAYABLE_KEY = 'openstream_playable_only';
+let ADDONS = [];
 let ONLY_PLAYABLE = true; // "Show only playable links" is ON by default
-try { ONLY_PLAYABLE = localStorage.getItem(PLAYABLE_KEY) !== '0'; } catch (_) {}
-function saveAddons() { try { localStorage.setItem(ADDONS_KEY, JSON.stringify(ADDONS)); } catch (_) {} scheduleSync(); }
+function saveAddons() { scheduleSync(); }
 const addonEndpoint = (a, path) => a.base + path + (a.query || '');
 function addonSupports(a, type, id) {
   const okType = !Array.isArray(a.types) || a.types.includes(type);
@@ -696,16 +681,9 @@ function streamCard(st, n) {
   </div>`;
 }
 
-/* ---------- localStorage-backed "saved" store (replaces data/saved.json) ---------- */
-const SAVED_KEY = 'cinemeta_saved';
-function readSaved() {
-  try { const v = JSON.parse(localStorage.getItem(SAVED_KEY)); return Array.isArray(v) ? v : []; }
-  catch { return []; }
-}
-function writeSaved(list) {
-  try { localStorage.setItem(SAVED_KEY, JSON.stringify(list)); scheduleSync(); return true; }
-  catch (_) { return false; }
-}
+/* ---------- the watchlist (kept in memory; the account is its only home) ---------- */
+function readSaved() { return WATCH.slice(); }
+function writeSaved(list) { WATCH = list; scheduleSync(); return true; }
 function addSaved({ id, type, name, poster, year, rating }) {
   const list = readSaved();
   if (!list.find((i) => i.id === id && i.type === type)) {
@@ -797,7 +775,6 @@ function checkSearchEngine() {
   })();
   return engineCheck;
 }
-checkSearchEngine(); // runs once per visit, in the background
 
 async function searchTitles(query, onPartial, signal) {
   await checkSearchEngine();
@@ -850,13 +827,10 @@ const qInput = document.getElementById('q');
 const searchStateEl = document.getElementById('searchState');
 const searchListEl = document.getElementById('searchList');
 
-/* ---- search history (kept on this device) ---- */
-const SH_KEY = 'openstream_search_history';
+/* ---- search history (kept in your account) ---- */
 const searchHistEl = document.getElementById('searchHistory');
-function loadHist() {
-  try { const a = JSON.parse(localStorage.getItem(SH_KEY) || '[]'); return Array.isArray(a) ? a.filter(x => typeof x === 'string' && x.trim()).slice(0, 10) : []; } catch (_) { return []; }
-}
-function saveHist(list) { try { localStorage.setItem(SH_KEY, JSON.stringify(list.slice(0, 10))); } catch (_) {} }
+function loadHist() { return RECENT.filter(x => typeof x === 'string' && x.trim()).slice(0, 10); }
+function saveHist(list) { RECENT = list.slice(0, 10); RECENT_AT = Date.now(); scheduleSync(); }
 function addHist(q) {
   q = (q || '').trim();
   if (q.length < 2) return;
@@ -1791,6 +1765,7 @@ function canonFor(r) {
   return null;
 }
 function router() {
+  if (!APP_STARTED) return; // nothing is loaded before login
   // track in-app depth: new entries have no state yet; back/forward restores the stored depth
   if (router.replacing) { // same page depth: this navigation replaced the current history entry
     router.replacing = false;
@@ -1931,7 +1906,6 @@ const playableSwitch = document.getElementById('playableSwitch');
 function syncPlayableSwitch() { playableSwitch.setAttribute('aria-checked', ONLY_PLAYABLE ? 'true' : 'false'); }
 playableSwitch.addEventListener('click', () => {
   ONLY_PLAYABLE = !ONLY_PLAYABLE;
-  try { localStorage.setItem(PLAYABLE_KEY, ONLY_PLAYABLE ? '1' : '0'); } catch (_) {}
   syncPlayableSwitch();
   touchSettings();
   setStatus(ONLY_PLAYABLE ? 'Showing only playable links.' : 'Showing all links, including magnet and download-only.', 'ok');
@@ -1948,10 +1922,10 @@ function syncPlayerSelect() {
   const cur = currentPlayer();
   playerSelect.innerHTML = PLAYERS.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
   playerSelect.value = cur.id;
-  playerHint.textContent = `Used by the Play button on stream cards. ${cur.name} must be installed on this device. This choice stays on this device.`;
+  playerHint.textContent = `Used by the Play button on stream cards. ${cur.name} must be installed on this device. Saved in your account, for this kind of device.`;
 }
 playerSelect.addEventListener('change', () => {
-  try { localStorage.setItem(PLAYER_KEY, playerSelect.value); } catch (_) {}
+  PLAYER_PREF[PLATFORM] = playerSelect.value;
   touchSettings();
   syncPlayerSelect();
   setStatus('Default player: ' + currentPlayer().name, 'ok');
@@ -1964,10 +1938,12 @@ syncPlayerSelect();
    ====================================================================== */
 const accOverlay = document.getElementById('accOverlay');
 const accViewEl = document.getElementById('accView');
+const gateEl = document.getElementById('authGate');
+const gateViewEl = document.getElementById('gateView');
 const dbFile = document.getElementById('dbFile');
 const profileBtn = document.getElementById('profileBtn');
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
-let accMode = 'guest';   // guest | signup | login | user | password | delete
+let accMode = 'login';   // login | signup (the entrance page)  |  user | password | delete (the account popup)
 let accAvail = null;     // null = not checked yet, true / false = answer of /api/account/status
 const SYNC = { state: 'idle', at: 0, msg: '' };
 
@@ -2010,18 +1986,21 @@ async function accApi(path, opt = {}) {
   if (!r.ok) throw Object.assign(new Error(data.error || `Something went wrong (HTTP ${r.status}).`), { status: r.status });
   return data;
 }
-function localLogout() {
-  ACC = null; saveAcc(); renderProfileBtn();
-  SYNC.state = 'idle'; SYNC.at = 0;
+function localLogout(msg) { // forget this login, then reload so nothing of the account stays in memory
+  ACC = null; saveAcc();
+  try { if (msg) sessionStorage.setItem('os_flash', msg); } catch (_) {}
+  location.reload();
 }
-function sessionEnded() {
-  localLogout();
-  if (accOverlay.classList.contains('open')) { accMode = 'login'; renderAccount(); accSay('Your login ended. Please log in again.', 'err'); }
-}
+function sessionEnded() { localLogout('Your login ended. Please log in again.'); }
 
-/* ---- sync: merge this device with the cloud copy, never lose anything ---- */
-const localData = () => ({ watchlist: readSaved(), addons: ADDONS.map(a => ({ ...a })), deleted: readDeleted(), settings: { playableOnly: ONLY_PLAYABLE }, settingsAt: +localStorage.getItem(SETTINGS_AT_KEY) || 0 });
+/* ---- sync: the account is the home of the data; this device keeps a working copy in memory ---- */
+const localData = () => ({
+  watchlist: readSaved(), addons: ADDONS.map(a => ({ ...a })), deleted: readDeleted(),
+  settings: { playableOnly: ONLY_PLAYABLE, player: { ...PLAYER_PREF } }, settingsAt: SETTINGS_AT,
+  recent: RECENT.slice(), recentAt: RECENT_AT,
+});
 const wTime = x => Date.parse(x.savedAt) || 0;
+const cleanPlayers = p => { const o = {}; Object.entries(p && typeof p === 'object' ? p : {}).slice(0, 5).forEach(([k, v]) => { if (/^[a-z]{2,10}$/.test(k) && typeof v === 'string' && /^[a-z0-9_-]{1,20}$/.test(v)) o[k] = v; }); return o; };
 function mergeData(L, C) {
   C = C && typeof C === 'object' ? C : {};
   const del = {};
@@ -2044,42 +2023,53 @@ function mergeData(L, C) {
   });
   const keep = {}, cutoff = Date.now() - 90 * 864e5;
   Object.entries(del).forEach(([k, t]) => { if (t > cutoff && !wl.has(k) && !ad.has(k)) keep[k] = t; });
-  const cloudNewer = (+C.settingsAt || 0) > L.settingsAt && C.settings && typeof C.settings.playableOnly === 'boolean';
+  const cs = C.settings && typeof C.settings === 'object' ? C.settings : {};
+  const cloudNewer = (+C.settingsAt || 0) > L.settingsAt;
+  const cp = cleanPlayers(cs.player);
+  const recentNewer = (+C.recentAt || 0) > L.recentAt && Array.isArray(C.recent);
   return {
     watchlist: [...wl.values()].sort((a, b) => wTime(b) - wTime(a)).slice(0, 1000),
     addons: [...ad.values()].slice(0, 50),
     deleted: Object.fromEntries(Object.entries(keep).sort((a, b) => b[1] - a[1]).slice(0, 500)),
-    settings: { playableOnly: cloudNewer ? C.settings.playableOnly : L.settings.playableOnly },
+    settings: {
+      playableOnly: cloudNewer && typeof cs.playableOnly === 'boolean' ? cs.playableOnly : L.settings.playableOnly,
+      player: cloudNewer ? { ...L.settings.player, ...cp } : { ...cp, ...L.settings.player }, // each kind of device keeps its own player
+    },
     settingsAt: cloudNewer ? +C.settingsAt : L.settingsAt,
+    recent: (recentNewer ? C.recent : L.recent).filter(x => typeof x === 'string' && x.trim()).slice(0, 10).map(x => x.slice(0, 100)),
+    recentAt: recentNewer ? +C.recentAt : L.recentAt,
   };
 }
 const canon = d => JSON.stringify({
   w: (d.watchlist || []).map(x => x.type + ':' + x.id + '@' + x.savedAt).sort(),
   a: (d.addons || []).map(x => x.base + (x.query || '') + '@' + (x.addedAt || 0)).sort(),
   d: Object.entries(d.deleted || {}).sort(),
-  s: [(d.settings || {}).playableOnly, d.settingsAt || 0],
+  s: [(d.settings || {}).playableOnly, Object.entries(cleanPlayers((d.settings || {}).player)).sort(), d.settingsAt || 0],
+  r: [d.recent || [], d.recentAt || 0],
 });
 function applyMerged(m) {
-  SYNC_APPLYING = true;
-  try {
-    writeSaved(m.watchlist);
-    ADDONS = m.addons; saveAddons();
-    writeDeleted(m.deleted);
-    if (m.settingsAt > (+localStorage.getItem(SETTINGS_AT_KEY) || 0) && typeof m.settings.playableOnly === 'boolean') {
-      ONLY_PLAYABLE = m.settings.playableOnly;
-      try { localStorage.setItem(PLAYABLE_KEY, ONLY_PLAYABLE ? '1' : '0'); localStorage.setItem(SETTINGS_AT_KEY, String(m.settingsAt)); } catch (_) {}
-      syncPlayableSwitch();
-    }
-  } finally { SYNC_APPLYING = false; }
-  renderAddonList(); loadSaved();
+  WATCH = m.watchlist; ADDONS = m.addons; DELETED = m.deleted;
+  ONLY_PLAYABLE = m.settings.playableOnly; PLAYER_PREF = m.settings.player; SETTINGS_AT = m.settingsAt;
+  RECENT = m.recent; RECENT_AT = m.recentAt;
+  syncPlayableSwitch(); syncPlayerSelect(); renderAddonList(); loadSaved();
 }
 const agoText = t => { const s = Math.max(0, Math.round((Date.now() - t) / 1000)); return s < 10 ? 'just now' : s < 60 ? s + ' seconds ago' : s < 3600 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago'; };
-const syncText = () => SYNC.state === 'syncing' ? 'Syncing...' : SYNC.state === 'error' ? 'Could not sync: ' + SYNC.msg : SYNC.at ? 'Synced ' + agoText(SYNC.at) : 'Not synced yet';
+const syncText = () => SYNC.state === 'syncing' ? 'Syncing...' : SYNC.state === 'error' ? 'Could not sync: ' + SYNC.msg : SYNC.at ? 'Saved ' + agoText(SYNC.at) : 'Not synced yet';
 function setSyncState(state, msg) {
   SYNC.state = state; SYNC.msg = msg || '';
   if (state === 'ok') SYNC.at = Date.now();
   const el = document.getElementById('accSyncTxt'); if (el) el.textContent = syncText();
 }
+function showNotice(text) { // small message at the bottom of the screen
+  let t = document.getElementById('playToast');
+  if (!t) { t = document.createElement('div'); t.id = 'playToast'; t.setAttribute('role', 'status'); document.body.appendChild(t); }
+  t.innerHTML = `<span>${esc(text)}</span><button type="button" aria-label="Close">&times;</button>`;
+  t.querySelector('button').onclick = () => t.classList.remove('show');
+  t.classList.add('show');
+  clearTimeout(playToastTimer);
+  playToastTimer = setTimeout(() => t.classList.remove('show'), 7000);
+}
+let CLOUD_VERSION = null, DIRTY = false, retryT;
 async function syncNow() {
   if (!ACC) return false;
   if (syncNow.busy) { syncNow.again = true; return false; }
@@ -2088,24 +2078,43 @@ async function syncNow() {
   try {
     for (let i = 0; i < 3; i++) {
       const cloud = await accApi('data', { method: 'GET' });
+      CLOUD_VERSION = cloud.version;
       if (typeof cloud.avatar === 'string' && cleanAvatarUrl(cloud.avatar) !== (ACC.avatar || '')) { ACC.avatar = cleanAvatarUrl(cloud.avatar); saveAcc(); showAvatar(); }
       const merged = mergeData(localData(), cloud.data);
       applyMerged(merged);
       if (cloud.data && canon(cloud.data) === canon(merged)) { ok = true; break; }
-      try { await accApi('data', { method: 'PUT', body: { data: merged, baseVersion: cloud.version } }); ok = true; break; }
+      try { const r = await accApi('data', { method: 'PUT', body: { data: merged, baseVersion: cloud.version } }); CLOUD_VERSION = r.version; ok = true; break; }
       catch (e) { if (e.status !== 409) throw e; } // somebody else wrote in between: read again and merge again
     }
     setSyncState(ok ? 'ok' : 'error', ok ? '' : 'please try again');
   } catch (e) { if (ACC) setSyncState('error', e.message); }
-  finally { syncNow.busy = false; if (syncNow.again) { syncNow.again = false; scheduleSync(); } }
+  finally {
+    syncNow.busy = false;
+    if (syncNow.again) { syncNow.again = false; scheduleSync(); }
+    else if (ok) { DIRTY = false; clearTimeout(retryT); }
+    else if (DIRTY && ACC) { showNotice('Could not save your changes yet. Retrying...'); clearTimeout(retryT); retryT = setTimeout(syncNow, 15000); }
+  }
   return ok;
 }
 function scheduleSync() {
   if (!ACC || SYNC_APPLYING) return;
+  DIRTY = true;
   clearTimeout(scheduleSync.t);
-  scheduleSync.t = setTimeout(syncNow, 2500);
+  scheduleSync.t = setTimeout(syncNow, 800);
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && ACC && Date.now() - SYNC.at > 60000) syncNow(); });
+// the tab is being closed or hidden with changes not saved yet: send them now
+function flushPending() {
+  if (!ACC || !DIRTY || CLOUD_VERSION == null) return;
+  try {
+    const body = JSON.stringify({ data: localData(), baseVersion: CLOUD_VERSION });
+    if (body.length < 60000) fetch('/api/account/data', { method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ACC.token }, body, keepalive: true }).catch(() => {});
+  } catch (_) {}
+}
+window.addEventListener('pagehide', flushPending);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return flushPending();
+  if (ACC && APP_STARTED && Date.now() - SYNC.at > 60000) syncNow();
+});
 
 /* ---- the popup ---- */
 function accSay(msg, cls) { const el = document.getElementById('accStatus'); if (el) { el.textContent = msg || ''; el.className = 'set-status ' + (cls || ''); } }
@@ -2117,34 +2126,25 @@ function installHtml() {
   if (isStandalone()) return '<div id="installBox"></div>';
   return `<div id="installBox"><label>App</label>${deferredInstall ? '<div class="set-actions tight"><button data-act="install">Install OpenStream</button></div>' : ''}<div class="s-note">${deferredInstall ? '' : (IS_IOS ? 'To install: tap Share, then "Add to Home Screen".' : 'To install: open your browser menu, then choose "Install app" or "Add to Home screen".')}</div></div>`;
 }
+const GATE_BRAND = '<div class="gate-brand">OpenStream</div>';
 const field = (id, label, extra) => `<label for="${id}">${label}</label><input id="${id}" ${extra || ''}>`;
 const USER_ATTR = 'autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="20"';
 function renderAccount() {
   let h = '';
-  if (accMode === 'guest') {
-    h = `<div class="acc-hero"><span class="av big">${PERSON_SVG}</span><h3>Your OpenStream account</h3><p>Optional. OpenStream works fine without one.</p></div>
-      <ul class="acc-perks">
-        <li><b>The same watchlist everywhere.</b> Open OpenStream on any phone or PC and your saved titles and addons are there.</li>
-        <li><b>A cloud backup.</b> Clearing your browser or changing phones will not wipe them.</li>
-        <li><b>Your own profile picture.</b> Paste a link to any image and it follows your account.</li>
-        <li><b>No email needed.</b> Just a username and a password.</li>
-      </ul>`
-      + (accAvail === false ? '<div class="s-note err">Accounts are not available right now. The app works as usual, and you can still make a backup below.</div>'
-        : `<div class="set-actions"><button class="primary" data-act="to-signup"${accAvail ? '' : ' disabled'}>Create account</button><button data-act="to-login"${accAvail ? '' : ' disabled'}>Log in</button></div>`)
-      + backupHtml() + installHtml() + statusHtml;
-  } else if (accMode === 'signup') {
-    h = `<h3>Create account</h3><p>Pick a username and a password. That is all.</p>
+  if (accMode === 'signup') {
+    h = `${GATE_BRAND}<h3>Create account</h3><p>Pick a username and a password. That is all. No email needed.</p>
       ${field('accUser', 'Username', USER_ATTR + ' placeholder="3-20 letters, numbers, . _ -"')}
       ${field('accPass', 'Password', 'type="password" autocomplete="new-password" maxlength="128" placeholder="At least 8 characters"')}
       ${field('accPass2', 'Confirm password', 'type="password" autocomplete="new-password" maxlength="128"')}
       <div class="acc-warn"><b>Save your username and password somewhere safe.</b> Use a notes app or a password manager. There is no email, so a lost password cannot be recovered. Do not reuse a password from another site.</div>
       <label class="acc-check"><input type="checkbox" id="accSaved"><span>I have saved my username and password.</span></label>
-      <div class="set-actions"><button data-act="to-guest">Back</button><button class="primary" data-act="signup" id="accGo" disabled>Create account</button></div>${statusHtml}`;
+      <div class="set-actions"><button data-act="to-login">Back to log in</button><button class="primary" data-act="signup" id="accGo" disabled>Create account</button></div>${statusHtml}`;
   } else if (accMode === 'login') {
-    h = `<h3>Log in</h3><p>Welcome back.</p>
+    h = `${GATE_BRAND}<h3>Log in</h3><p>Log in to use OpenStream. Your watchlist and addons are saved in your account, not on this device.</p>
       ${field('accUser', 'Username', USER_ATTR)}
       ${field('accPass', 'Password', 'type="password" autocomplete="current-password" maxlength="128"')}
-      <div class="set-actions"><button data-act="to-guest">Back</button><button class="primary" data-act="login" id="accGo">Log in</button></div>${statusHtml}`;
+      <div class="set-actions"><button class="primary" data-act="login" id="accGo">Log in</button></div>
+      <p class="gate-switch">New here? <button type="button" class="linkbtn" data-act="to-signup">Create an account</button></p>${statusHtml}`;
   } else if (accMode === 'password') {
     h = `<h3>Change password</h3><p>Other devices will be logged out. This one stays logged in.</p>
       ${field('accCur', 'Current password', 'type="password" autocomplete="current-password" maxlength="128"')}
@@ -2153,7 +2153,7 @@ function renderAccount() {
       <div class="acc-warn"><b>Save the new password somewhere safe.</b> It cannot be recovered if you lose it.</div>
       <div class="set-actions"><button data-act="to-user">Back</button><button class="primary" data-act="password" id="accGo">Update password</button></div>${statusHtml}`;
   } else if (accMode === 'delete') {
-    h = `<h3>Delete account</h3><p>This removes your account and its cloud copy for good. Your watchlist and addons stay on this device.</p>
+    h = `<h3>Delete account</h3><p>This removes your account and everything saved in it for good. You can export a local backup first.</p>
       ${field('accPass', 'Your password', 'type="password" autocomplete="current-password" maxlength="128"')}
       <div class="set-actions"><button data-act="to-user">Back</button><button class="danger" data-act="delete" id="accGo">Delete forever</button></div>${statusHtml}`;
   } else { // user
@@ -2174,19 +2174,16 @@ function renderAccount() {
       </div>
       ${installHtml()}${statusHtml}`;
   }
-  accViewEl.innerHTML = h;
-  const first = accViewEl.querySelector('#accUser, #accCur, #accPass');
-  if (first && accMode !== 'guest') setTimeout(() => first.focus({ preventScroll: true }), 50);
+  const target = (accMode === 'login' || accMode === 'signup') ? gateViewEl : accViewEl;
+  target.innerHTML = h;
+  const first = target.querySelector('#accUser, #accCur, #accPass');
+  if (first) setTimeout(() => first.focus({ preventScroll: true }), 50);
 }
-async function openAccount() {
-  accMode = ACC ? 'user' : 'guest';
+function openAccount() {
+  accMode = 'user';
   renderAccount();
   accOverlay.classList.add('open'); document.body.classList.add('lock');
-  if (!ACC && accAvail === null) {
-    try { await accApi('status', { method: 'GET', auth: false }); accAvail = true; } catch (_) { accAvail = false; }
-    if (accOverlay.classList.contains('open') && accMode === 'guest') renderAccount();
-  }
-  if (ACC) syncNow();
+  syncNow();
 }
 function closeAccount() { accOverlay.classList.remove('open'); if (!setOverlay.classList.contains('open')) document.body.classList.remove('lock'); }
 profileBtn.addEventListener('click', openAccount);
@@ -2209,10 +2206,7 @@ async function busy(btn, fn) {
 async function enterAccount(d) {
   ACC = { username: d.username, token: d.token, avatar: cleanAvatarUrl(d.avatar) };
   saveAcc();
-  renderProfileBtn();
-  accMode = 'user'; renderAccount();
-  await syncNow();
-  accSay(SYNC.state === 'ok' ? 'You are in. Your watchlist and addons are synced.' : 'You are in. Sync will retry in a moment.', SYNC.state === 'ok' ? 'ok' : '');
+  await boot(); // loads the account, then opens the app
 }
 function showAvatar() { // redraw the big picture in the popup
   const av = accViewEl.querySelector('.acc-hero .av');
@@ -2241,14 +2235,15 @@ const confirmTap = (btn, label) => {
   setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = old; } }, 4000);
   return false;
 };
-accViewEl.addEventListener('click', e => {
+const onAccClick = e => {
   const b = e.target.closest('[data-act]');
   if (!b) return;
   const act = b.dataset.act;
   const go = (mode) => { accMode = mode; renderAccount(); };
   if (act === 'to-signup') return go('signup');
   if (act === 'to-login') return go('login');
-  if (act === 'to-guest') return go(ACC ? 'user' : 'guest');
+  if (act === 'to-login') return go('login');
+  if (act === 'retry') return boot();
   if (act === 'to-user') return go('user');
   if (act === 'to-password') return go('password');
   if (act === 'to-delete') return go('delete');
@@ -2263,12 +2258,12 @@ accViewEl.addEventListener('click', e => {
     return;
   }
   if (act === 'sync') return busy(b, async () => { const ok = await syncNow(); accSay(ok ? 'Synced.' : 'Could not sync: ' + SYNC.msg, ok ? 'ok' : 'err'); });
-  if (act === 'logout') { if (!confirmTap(b, 'Tap again to log out')) return; localLogout(); accMode = 'guest'; renderAccount(); accSay('Logged out. Your watchlist and addons stay on this device.', 'ok'); return; }
+  if (act === 'logout') { if (!confirmTap(b, 'Tap again to log out')) return; localLogout('You are logged out.'); return; }
   if (act === 'logout-all') {
     if (!confirmTap(b, 'Tap again to confirm')) return;
     return busy(b, async () => {
       try { await accApi('logout-all'); } catch (er) { if (er.status !== 401) { accSay(er.message, 'err'); return; } }
-      localLogout(); accMode = 'guest'; renderAccount(); accSay('Logged out of every device.', 'ok');
+      localLogout('Logged out of every device.');
     });
   }
   if (act === 'signup') return busy(b, async () => {
@@ -2302,16 +2297,17 @@ accViewEl.addEventListener('click', e => {
     if (!confirmTap(b, 'Tap again to delete forever')) return;
     try {
       await accApi('delete', { body: { password: val('accPass') } });
-      localLogout(); accMode = 'guest'; renderAccount(); accSay('Your account was deleted. Your watchlist and addons stay on this device.', 'ok');
+      localLogout('Your account was deleted.');
     } catch (er) { accSay(er.message, 'err'); }
   });
-});
-accViewEl.addEventListener('change', e => { if (e.target.id === 'accSaved') document.getElementById('accGo').disabled = !e.target.checked; });
-accViewEl.addEventListener('keydown', e => {
+};
+const onAccChange = e => { if (e.target.id === 'accSaved') document.getElementById('accGo').disabled = !e.target.checked; };
+const onAccKey = e => {
   if (e.key !== 'Enter' || e.target.tagName !== 'INPUT' || e.target.type === 'checkbox') return;
   const go = document.getElementById(e.target.id === 'accPic' ? 'accPicSave' : 'accGo');
   if (go && !go.disabled) go.click();
-});
+};
+[accViewEl, gateViewEl].forEach(el => { el.addEventListener('click', onAccClick); el.addEventListener('change', onAccChange); el.addEventListener('keydown', onAccKey); });
 
 /* ---- local JSON backup: everything except the password ---- */
 function exportBackup() {
@@ -2385,6 +2381,79 @@ dbFile.addEventListener('change', async () => {
 });
 renderProfileBtn();
 
+
+/* ======================================================================
+   ENTRANCE: nobody gets in without an account. After login the data is loaded from the account
+   into memory, and nothing is written to this device (only the login itself stays, so you are
+   not asked at every visit).
+   ====================================================================== */
+// data that older versions of the app kept on this device: moved into the account once, then removed
+const LEGACY_KEYS = ['openstream_addons', 'openstream_addon', 'openstream_playable_only', 'openstream_player', 'openstream_deleted', 'openstream_settings_at', 'cinemeta_saved', 'openstream_search_history'];
+function readLegacy() {
+  const get = k => { try { return localStorage.getItem(k); } catch (_) { return null; } };
+  if (!LEGACY_KEYS.some(k => get(k) !== null)) return null;
+  const json = (k, d) => { try { const v = JSON.parse(get(k)); return v == null ? d : v; } catch (_) { return d; } };
+  const arr = k => { const v = json(k, []); return Array.isArray(v) ? v : []; };
+  let addons = arr('openstream_addons').map(sanitizeAddon).filter(Boolean);
+  const old = get('openstream_addon'), p = old && parseAddonUrl(old);
+  if (!addons.length && p) addons = [sanitizeAddon({ name: hostOf(p.base), base: p.base, query: p.query })].filter(Boolean);
+  const del = json('openstream_deleted', {});
+  const pl = get('openstream_player');
+  return {
+    watchlist: arr('cinemeta_saved').map(normWatchItem).filter(Boolean), addons,
+    deleted: del && typeof del === 'object' && !Array.isArray(del) ? del : {},
+    hasSettings: get('openstream_playable_only') !== null || pl !== null,
+    playable: get('openstream_playable_only') !== '0', player: pl, settingsAt: +get('openstream_settings_at') || 0,
+    recent: arr('openstream_search_history').filter(x => typeof x === 'string' && x.trim()).slice(0, 10),
+  };
+}
+function adoptLegacy(l) {
+  WATCH = l.watchlist; ADDONS = l.addons; DELETED = l.deleted;
+  if (l.hasSettings) { ONLY_PLAYABLE = l.playable; if (l.player) PLAYER_PREF = { [PLATFORM]: l.player }; SETTINGS_AT = l.settingsAt || 1; }
+  RECENT = l.recent; RECENT_AT = l.recent.length ? 1 : 0;
+}
+const clearLegacy = () => LEGACY_KEYS.forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
+
+function gateShow(html) { gateEl.hidden = false; document.body.classList.add('lock'); if (html != null) gateViewEl.innerHTML = html; }
+function gateHide() { gateEl.hidden = true; document.body.classList.remove('lock'); }
+function gateNotice(title, text, retry) {
+  gateShow(`${GATE_BRAND}<h3>${esc(title)}</h3><p>${esc(text)}</p>` + (retry ? '<div class="set-actions"><button class="primary" data-act="retry">Try again</button></div>' : ''));
+}
+function startApp() {
+  if (APP_STARTED) return;
+  APP_STARTED = true;
+  renderProfileBtn(); syncPlayableSwitch(); syncPlayerSelect(); renderAddonList();
+  checkSearchEngine(); // one test request to IMDb decides which search engine this visit uses
+  loadSaved();
+  router();
+  onNav.k = location.pathname + location.search + location.hash;
+}
+async function boot() {
+  if (boot.busy) return;
+  boot.busy = true;
+  try {
+    if (!ACC) { // not logged in: the entrance page
+      gateNotice('OpenStream', 'Loading...');
+      try { await accApi('status', { method: 'GET', auth: false }); }
+      catch (e) { gateNotice('OpenStream is not available right now', e.message, true); return; }
+      if (accMode !== 'signup') accMode = 'login';
+      gateShow(); renderAccount();
+      let flash = '';
+      try { flash = sessionStorage.getItem('os_flash') || ''; sessionStorage.removeItem('os_flash'); } catch (_) {}
+      if (flash) accSay(flash, 'ok');
+      return;
+    }
+    gateNotice('Loading your account', 'One moment...');
+    const legacy = readLegacy();
+    if (legacy) adoptLegacy(legacy);
+    const ok = await syncNow();
+    if (!ACC) return; // the login had ended: the page is reloading to the entrance
+    if (!ok) { gateNotice('Could not load your account', SYNC.msg || 'Check your connection and try again.', true); return; }
+    if (legacy) clearLegacy(); // safely in the account now
+    gateHide(); startApp();
+  } finally { boot.busy = false; }
+}
+
 /* ---------- Install as app (PWA) ---------- */
 let deferredInstall = null;
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
@@ -2429,9 +2498,6 @@ document.addEventListener('error', e => {
   i.style.visibility = 'hidden';
 }, true);
 
-loadSaved();
-router();
-if (ACC) syncNow();
-onNav.k = location.pathname + location.search + location.hash;
+boot();
 // the old local title index is gone: free the space it used on this device
 try { indexedDB.deleteDatabase('openstream_local'); } catch (_) {}
