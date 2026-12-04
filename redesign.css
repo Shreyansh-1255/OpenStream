@@ -229,11 +229,6 @@ html{touch-action:pan-x pan-y}
 .back-btn.share-btn{left:auto;right:max(14px,calc((100vw - var(--bw,var(--maxw)))/2 + 14px));padding:0 14px 0 12px}
 .back-btn.share-btn.ok{color:var(--gold)}
 
-/* ---------- profile button (replaces the theme button) ---------- */
-#profileBtn.has-av{padding:0;overflow:hidden}
-#profileBtn .pi-avatar{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
-#profileBtn .pi-avatar[hidden]{display:none}
-
 /* ---------- Settings: player select ---------- */
 .set-select{width:100%;font:inherit;font-size:13px;padding:10px 11px;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;color:var(--text);outline:none}
 .set-select:focus{border-color:var(--gold)}
@@ -248,8 +243,6 @@ html{touch-action:pan-x pan-y}
 .av svg{position:absolute;width:55%;height:55%}
 .av:has(svg)::before{content:none}
 .av.big{width:96px;height:96px;font-size:34px;margin:4px 0 2px}
-.acc-shuffle{display:inline-flex;align-items:center;gap:7px;padding:8px 14px;border-radius:999px;border:1px solid var(--line);background:var(--surface-2);color:var(--text);font:inherit;font-size:12.5px;font-weight:600;cursor:pointer}
-.acc-shuffle svg{width:15px;height:15px}
 .acc-perks{list-style:none;margin:6px 0 4px;padding:0;display:flex;flex-direction:column;gap:8px}
 .acc-perks li{font-size:12.5px;line-height:1.45;color:var(--muted);padding:9px 11px;background:var(--surface-2);border:1px solid var(--line);border-radius:8px}
 .acc-perks li b{color:var(--text);font-weight:600}
