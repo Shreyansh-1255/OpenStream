@@ -270,24 +270,3 @@ html{touch-action:pan-x pan-y}
 
 /* picture field: the buttons sit below it with a gap */
 .set-actions.acc-pic-actions{margin-top:8px}
-
-/* ---------- v19: stream card = title + description + badges; the whole card is the button ---------- */
-.sx{position:relative;display:block;width:100%;text-align:left;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;font:inherit;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:13px;padding:11px 13px 10px;margin:0 0 9px;cursor:pointer;-webkit-tap-highlight-color:transparent;transition:transform .15s ease,border-color .15s ease,background .15s ease}
-.sx:active{transform:scale(.985);border-color:var(--gold);background:var(--surface-2)}
-.sx:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
-@media (hover:hover) and (pointer:fine){.sx:hover{border-color:color-mix(in srgb,var(--gold) 45%,var(--line));background:var(--surface-2)}}
-.sx-title{padding-right:26px;font-weight:700;font-size:15px;line-height:1.3;color:var(--text);overflow-wrap:anywhere}
-.sx-desc{margin-top:4px;font-size:12.5px;line-height:1.45;color:var(--muted);white-space:pre-line;overflow-wrap:anywhere}
-.sx-badges{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:9px}
-.sx-badges img{height:18px;width:auto;display:block;border-radius:5px}
-.sx .bt{display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:6px;border:1.5px solid var(--gold);background:#0c0a08;color:#fff;font:700 10.5px/1 'DM Sans',sans-serif;letter-spacing:.02em;white-space:nowrap}
-.sx-size{display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:6px;background:var(--surface-2);color:var(--muted);font:700 10.5px/1 'DM Sans',sans-serif;letter-spacing:.03em;white-space:nowrap}
-/* the badge pictures are white lettering: on the light theme they need their own dark background */
-:root[data-theme="light"] .sx-badges img{background:#1b1712}
-:root[data-theme="light"] .sx-size{background:var(--line)}
-
-.sx *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
-.sx-badges img{-webkit-user-drag:none;pointer-events:none}
-.sx .ib{top:8px;right:9px;width:22px;height:22px}
-.sx-badges img.red{box-shadow:0 0 0 1px rgba(0,0,0,.25)}
-.sx .bt{color:#fff}
