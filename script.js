@@ -57,6 +57,17 @@ function parseAddonUrl(raw) {
   const path = u.pathname.replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
   return { base: u.origin + path, query: u.search };
 }
+// One identity for an addon URL, so the same addon cannot be added twice just because its URL is written differently:
+// with or without /manifest.json, http or https, upper or lower case host, a trailing slash, %7B or {, query in another order.
+function addonKey(base, query) {
+  try {
+    const u = new URL(String(base).replace(/\/+$/, '') + '/manifest.json' + (query || ''));
+    const path = u.pathname.replace(/\/manifest\.json$/i, '').split('/').map(seg => { try { return decodeURIComponent(seg); } catch (_) { return seg; } }).join('/').replace(/\/+$/, '');
+    const q = [...u.searchParams.entries()].map(([k, v]) => k + '=' + v).sort().join('&');
+    return u.hostname.toLowerCase() + (u.port ? ':' + u.port : '') + path + (q ? '?' + q : '');
+  } catch (_) { return String(base) + (query || ''); }
+}
+const hostKey = base => { try { return new URL(base).hostname.toLowerCase(); } catch (_) { return ''; } };
 function hostOf(u) { try { return new URL(u).host; } catch (_) { return u; } }
 let ADDONS = [];
 let ONLY_PLAYABLE = true; // "Show only playable links" is ON by default
@@ -85,11 +96,25 @@ function goStreams(type, id, name) {
 let streamsToken = 0;
 let addonFilter = ''; // '' = All addons; otherwise the addon's name (remembered for this browser tab)
 try { addonFilter = sessionStorage.getItem('openstream_afilter') || ''; } catch (_) {}
-async function fetchAddonStreams(a, type, id) {
-  const r = await fetch(addonEndpoint(a, `/stream/${type}/${encodeURIComponent(id)}.json`), { cache: 'no-store', signal: AbortSignal.timeout(15000) });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const d = await r.json();
-  return (d.streams || []).map(s => ({ ...s, _addon: a.name }));
+// Stream lists are kept in memory for 15 minutes per addon + title, so going back and opening the same title again does not ask the addons again.
+// A failed request is never kept. Reloading the page starts fresh.
+const STREAM_TTL = 15 * 60 * 1000;
+const streamCache = new Map(); // key -> { t: time saved, p: promise of the raw stream list }
+function fetchAddonStreams(a, type, id) {
+  const key = addonKey(a.base, a.query) + '|' + type + '|' + id;
+  const hit = streamCache.get(key);
+  if (hit && Date.now() - hit.t < STREAM_TTL) return hit.p.then(list => list.map(s => ({ ...s, _addon: a.name })));
+  const p = (async () => {
+    const r = await fetch(addonEndpoint(a, `/stream/${type}/${encodeURIComponent(id)}.json`), { cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    return Array.isArray(d.streams) ? d.streams : [];
+  })();
+  const entry = { t: Date.now(), p };
+  streamCache.set(key, entry);
+  p.catch(() => { if (streamCache.get(key) === entry) streamCache.delete(key); });
+  if (streamCache.size > 60) for (const [k, v] of streamCache) { if (Date.now() - v.t >= STREAM_TTL || streamCache.size > 60) streamCache.delete(k); }
+  return p.then(list => list.map(s => ({ ...s, _addon: a.name })));
 }
 async function initStreamsView(type, id, name) {
   const box = document.getElementById('streamsContent');
@@ -139,41 +164,25 @@ async function initStreamsView(type, id, name) {
   const tors = torrents
     .filter(x => { const h = x.infoHash.trim().toLowerCase(); return !seenH.has(h) && seenH.add(h); })
     .sort((a, b) => qRank(a) - qRank(b) || torrentSeeds(b) - torrentSeeds(a));
-  const groups = [], byKey = new Map();
-  streams.forEach(s => {
-    const k = mirrorKey(s);
-    if (k && byKey.has(k)) { byKey.get(k)._members.push(s); return; }
-    s._members = [s];
-    groups.push(s);
-    if (k) byKey.set(k, s);
-  });
-  // "Show only playable links": drop download-only servers (10Gbps); a card with none left disappears
+  tors.forEach(x => { x._tor = true; x._src = (((x.description || x.title || '').match(/\u2699\uFE0F?\s*([^\n]+)/) || [])[1] || '').trim() || 'Magnet'; });
+  // every link is its own card. \"Show only playable links\": download-only links are left out
   let hiddenDl = 0;
-  if (ONLY_PLAYABLE) {
-    for (let i = groups.length - 1; i >= 0; i--) {
-      const ms = groups[i]._members.filter(m => !isDownloadOnly(serverOf(m).label));
-      if (!ms.length) { hiddenDl++; groups.splice(i, 1); }
-      else if (ms.length !== groups[i]._members.length) groups[i] = { ...ms[0], _members: ms };
-    }
-  }
+  const groups = ONLY_PLAYABLE ? streams.filter(x => !isDownloadOnlyStream(x) || (hiddenDl++, false)) : streams;
   const total = groups.length + tors.length;
   const names = [...new Set(active.map(a => a.name))]; // one tab per addon
   const paint = () => {
     // how many cards each addon has for this title
     const counts = {};
     names.forEach(n => { counts[n] = 0; });
-    groups.forEach(g => new Set(g._members.map(m => m._addon)).forEach(n => { if (n in counts) counts[n]++; }));
+    groups.forEach(g => { if (g._addon in counts) counts[g._addon]++; });
     tors.forEach(x => { if (x._addon in counts) counts[x._addon]++; });
     const sel = (addonFilter && counts[addonFilter] > 0) ? addonFilter : ''; // chosen addon has nothing for this title: show everything
     aTabsEl.innerHTML = [''].concat(names).map(n => `<button type="button" data-a="${esc(n)}" class="${n === sel ? 'on' : ''}"${n && !counts[n] ? ' disabled' : ''}>${n ? esc(n) : 'All'}</button>`).join('');
     aTabsEl.style.display = total && names.length > 1 ? '' : 'none';
     const onTab = aTabsEl.querySelector('.on'); // keep the selected addon in view
     if (onTab) aTabsEl.scrollLeft = onTab.offsetLeft - (aTabsEl.clientWidth - onTab.offsetWidth) / 2;
-    // with an addon selected, each card keeps only that addon's download buttons
-    const g = !sel ? groups : groups.map(s => {
-      const ms = s._members.filter(m => m._addon === sel);
-      return ms.length ? { ...ms[0], _members: ms } : null;
-    }).filter(Boolean);
+    // with an addon selected, only that addon's cards
+    const g = !sel ? groups : groups.filter(x => x._addon === sel);
     const t = !sel ? tors : tors.filter(x => x._addon === sel);
     cardItems = g.concat(t);
     let html = g.map((s, n) => streamCard(s, n)).join('');
@@ -185,7 +194,7 @@ async function initStreamsView(type, id, name) {
     } else if (!g.length) {
       html = '<div class="s-note">No direct streams' + (sel ? ' from ' + esc(sel) : '') + '.</div>';
     }
-    if (t.length) html += `<div class="s-sec">Magnet links <span>${t.length}</span></div>` + t.map((s, n) => torrentCard(s, g.length + n)).join('');
+    if (t.length) html += `<div class="s-sec">Magnet links <span>${t.length}</span></div>` + t.map((s, n) => streamCard(s, g.length + n)).join('');
     if (hiddenTorrents) html += `<div class="s-note">${hiddenTorrents} magnet link${hiddenTorrents > 1 ? 's' : ''} hidden. <a href="#" onclick="openSettings();return false;" style="color:var(--gold);text-decoration:underline;">Enable in Settings</a></div>`;
     if (skipped) html += `<div class="s-note">${skipped} stream${skipped > 1 ? 's' : ''} skipped (unsupported format).</div>`;
     if (failed.length && failed.length < active.length) html += `<div class="s-note err">Could not load from: ${esc(failed.join(', '))}</div>`;
@@ -199,6 +208,7 @@ async function initStreamsView(type, id, name) {
     paint();
   });
   paint();
+  loadBadges().then(changed => { if (changed && token === streamsToken) paint(); });
 }
 
 /* ======================================================================
@@ -555,18 +565,6 @@ function magnetFor(s) {
     .forEach(x => { m += '&tr=' + encodeURIComponent(x.slice(8)); });
   return m;
 }
-function torrentCard(st, n) {
-  const text = st.description || st.title || '';
-  const src = ((text.match(/\u2699\uFE0F?\s*([^\n]+)/) || [])[1] || '').trim();
-  st._tor = true;
-  st._src = src || 'Magnet';
-  return `<div class="s-card tor">
-    <button class="ib" type="button" data-n="${n}" aria-label="Show details">${INFO_IC}</button>
-    ${releaseChips(st, false)}
-    <div class="s-file">${esc(shownName(st))}</div>
-    <div class="srv-list">${serverRow(`<div class="s-btns"><a class="dl" href="#" data-url="${esc(magnetFor(st))}" onclick="copyLink(this);return false;">${ICONS.copy} Copy magnet link</a></div>`)}</div>
-  </div>`;
-}
 // Signed (S3/R2) links: work out the remaining time from X-Amz-Date + X-Amz-Expires
 function leftMs(url) {
   try {
@@ -591,36 +589,7 @@ function copyLink(el) {
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(url).then(done, fallback);
   else fallback();
 }
-function seedChip(st) {
-  if (!st._tor) return '';
-  const m = (st.description || st.title || '').match(/\u{1F464}\s*(\d+)/u);
-  if (!m) return '';
-  return `<span class="rchip seed" title="Seeders: people sharing this magnet right now"><svg class="rci" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg>${esc(m[1])} Seeders</span>`;
-}
-function releaseChips(st, showServer = true) {
-  const q = qualityOf(st);
-  const size = sizeOf(st);
-  const sv = serverOf(st);
-  const pr = printOfStream(st, q);
-  return `<div class="rchips">`
-    + (q ? `<span class="rchip ${q === '4K' ? 'res' : ''}">${esc(q)}</span>` : '')
-    + (size ? `<span class="rchip">${esc(size)}</span>` : '')
-    + seedChip(st)
-    + (showServer && sv.label ? `<span class="rchip">${esc(sv.label)}</span>` : '')
-    + (pr ? `<span class="rchip"><svg class="rci" viewBox="0 0 512 512" aria-hidden="true"><use href="#i-${pr.key}"/></svg>${esc(pr.label)}</span>` : '')
-    + `</div>`;
-}
-// PixelDrain blocks direct hotlinks ("hotlink detected"), so open the file's detail page instead:
-// https://pixeldrain.com/api/file/ID?download  ->  https://pixeldrain.com/u/ID
-function downloadUrl(url) {
-  const m = String(url || '').match(/^(https?:\/\/(?:[^\/?#]*\.)?pixeldrain\.[a-z]+)\/api\/file\/([^\/?#]+)/i);
-  return m ? m[1] + '/u/' + m[2] : url;
-}
-function downloadLabel(label) {
-  const l = String(label || '').trim().replace(/^10\s*-?\s*gbps$/i, '10Gbps');
-  return l ? `Download (${l})` : 'Download';
-}
-// Two equal buttons per link: Copy link + Play in an external player (Outplayer on iPhone/iPad, MPV elsewhere)
+// Playing happens in an external player app (Outplayer on iPhone/iPad, MPV elsewhere)
 // "Play in ..." can't ask the phone whether the app exists, so: open the app link and watch whether the page is left
 // (the app opened). If the page just stays there, the app is most likely missing -> tell the person to install it.
 let playToastTimer;
@@ -648,38 +617,136 @@ function launchApp(href, app, installUrl) {
     if (!left && !document.hidden) showPlayToast(app, installUrl);
   }, 2200);
 }
-function playExternal(el) {
-  const url = el.dataset.url || '';
-  const m = url.match(/^(https?):\/\/(.+)$/i);
-  const p = currentPlayer();
-  if (!m || !p) { copyLink(el); return; } // computer: no player app to open, so just copy the link
-  launchApp(p.href(url, m[1].toLowerCase(), m[2]), p.name, p.store);
+/* ======================================================================
+   STREAM CARDS: title + description + badges. The whole card is the button:
+   - playable link -> opens in the default player app (on a computer: copies the link)
+   - magnet link / download-only link -> copies the link and says it cannot be streamed
+   Badges come from the Nuvio badges.json (live copy from GitHub; the same list is built in as a fallback).
+   ====================================================================== */
+const BADGES_URL = 'https://raw.githubusercontent.com/Shreyansh-1255/Nuvio-badge/main/badges.json';
+const BADGE_FILES = ['1080p', '2160p', '720p', 'dead-torrent', 'download-only', 'hindi', 'multi-lang', 'theater-rec']; // copies live in /badges/
+const FALLBACK_BADGES = {"filters":[{"id":"res-2160p","groupId":"resolution","name":"2160p","pattern":"(?is)^(?!.*(?<![a-z0-9])((hd|hq)[ .-]?cam([ .-]?rip)?|cam[ .-]?rip|cam|hd[ .-]?ts|tele[ .-]?sync|hd[ .-]?tc|tele[ .-]?cine|pre[ .-]?dvd|pdvd|dvd[ .-]?scr)(?![a-z0-9]))(?:(?=.*(?<![a-z0-9])(2160p?|4k)(?![a-z0-9])(?![ ]?[mg]b))|(?!.*(?<![a-z0-9])(1080p?|720p|576p|480p|fhd|full[ .-]?hd)(?![a-z0-9])(?![ ]?[mg]b))(?=.*(?<![a-z0-9])uhd(?![a-z0-9])))","imageURL":"https://raw.githubusercontent.com/Shreyansh-1255/Nuvio-badge/main/2160p.svg","tagColor":"#FF0877F9","borderColor":"#FFFFD600"},{"id":"res-1080p","groupId":"resolution","name":"1080p","pattern":"(?is)^(?!.*(?<![a-z0-9])((hd|hq)[ .-]?cam([ .-]?rip)?|cam[ .-]?rip|cam|hd[ .-]?ts|tele[ .-]?sync|hd[ .-]?tc|tele[ .-]?cine|pre[ .-]?dvd|pdvd|dvd[ .-]?scr)(?![a-z0-9]))(?=.*(?<![a-z0-9])(1080p?|fhd|full[ .-]?hd)(?![a-z0-9])(?![ ]?[mg]b))","imageURL":"https://raw.githubusercontent.com/Shreyansh-1255/Nuvio-badge/main/1080p.svg","tagColor":"#FF0877F9","borderColor":"#FFFFD600"},{"id":"res-720p","groupId":"resolution","name":"720p","pattern":"(?is)^(?!.*(?<![a-z0-9])((hd|hq)[ .-]?cam([ .-]?rip)?|cam[ .-]?rip|cam|hd[ .-]?ts|tele[ .-]?sync|hd[ .-]?tc|tele[ .-]?cine|pre[ .-]?dvd|pdvd|dvd[ .-]?scr)(?![a-z0-9]))(?=.*(?<![a-z0-9])720p(?![a-z0-9]))","imageURL":"https://raw.githubusercontent.com/Shreyansh-1255/Nuvio-badge/main/720p.svg","tagColor":"#FF0877F9","borderColor":"#FFFFD600"},{"id":"lang-hindi","groupId":"language","name":"HINDI","pattern":"(?is)(?<![a-z0-9])(hindi|hin)(?![a-z0-9])","imageURL":"https://raw.githubusercontent.com/Shreyansh-1255/Nuvio-badge/main/hindi.svg","tagColor":"#FF0877F9","borderColor":"#FFFFD600"},{"id":"lang-multi","groupId":"language","name":"MULTI LANG.","pattern":"(?is)(?<![a-z0-9])(?:multi|multi[ .-]?(?:audio|lang(?:uage)?s?)|dual[ .-]?audio)(?![a-z0-9])|(?<![a-z0-9])(hindi|english|tamil|telugu|malayalam|kannada|bengali|punjabi|marathi|gujarati|urdu|korean|japanese|chinese|spanish|french|german|russian|arabic|turkish|thai)(?![a-z0-9]).*(?<![a-z0-9])(?!\\1(?![a-z0-9]))(?:hindi|english|tamil|telugu|malayalam|kannada|bengali|punjabi|marathi|gujarati|urdu|korean|japanese|chinese|spanish|french|german|russian|arabic|turkish|thai)(?![a-z0-9])","imageURL":"https://raw.githubusercontent.com/Shreyansh-1255/Nuvio-badge/main/multi-lang.svg","tagColor":"#FF0877F9","borderColor":"#FFFFD600"},{"id":"download-only","groupId":"warning","name":"DOWNLOAD ONLY","pattern":"(?is)(?<![a-z0-9])download[ ._-]*only(?![a-z0-9])","imageURL":"https://raw.githubusercontent.com/Shreyansh-1255/Nuvio-badge/main/download-only.svg","tagColor":"#FF0877F9","borderColor":"#FFFF1744"},{"id":"theater-rec","groupId":"source","name":"THEATER REC.","pattern":"(?is)(?<![a-z0-9])((hd|hq)[ .-]?cam([ .-]?rip)?|cam[ .-]?rip|cam|hd[ .-]?ts|tele[ .-]?sync|hd[ .-]?tc|tele[ .-]?cine|pre[ .-]?dvd|pdvd|dvd[ .-]?scr)(?![a-z0-9])","imageURL":"https://raw.githubusercontent.com/Shreyansh-1255/Nuvio-badge/main/theater-rec.svg","tagColor":"#FF0877F9","borderColor":"#FFFF1744"},{"id":"dead-torrent","groupId":"warning","name":"DEAD TORRENT","pattern":"(?is)(dead[ ._-]*torrent|(?:👤|seeders?|seeds?)[ :=]*0(?![0-9.,]))","imageURL":"https://raw.githubusercontent.com/Shreyansh-1255/Nuvio-badge/main/dead-torrent.svg","tagColor":"#FF0877F9","borderColor":"#FFFF1744"}]};
+// Nuvio patterns are Java/Kotlin regexes: a leading "(?is)" turns into flags in JavaScript
+function compilePattern(p) {
+  let flags = '';
+  const m = /^\(\?([a-z]+)\)/.exec(p);
+  if (m) { p = p.slice(m[0].length); for (const c of m[1]) if ('ims'.includes(c) && !flags.includes(c)) flags += c; }
+  try { return new RegExp(p, flags); } catch (_) { return null; }
 }
-// 10Gbps servers are download-only (they can't be streamed), so they get a single Copy button
-const isDownloadOnly = label => /^10\s*-?\s*gbps$/i.test(String(label || '').trim());
-function streamButtons(m, label, dlOnly) {
-  const pl = currentPlayer();
-  const play = pl ? 'Play in ' + pl.name : '';
-  const name = label ? `<div class="srv-name">${esc(label)}</div>` : '';
-  const copy = (txt) => `<button type="button" class="sb dl" data-url="${esc(m.url)}" onclick="copyLink(this)" aria-label="Copy original link">${ICONS.copy} ${txt}</button>`;
-  if (dlOnly) return name + `<div class="s-btns one">${copy('Copy link (download only)')}</div>`;
-  if (!pl) return name + `<div class="s-btns one">${copy('Copy link')}</div>`;
-  if (ONLY_PLAYABLE) return name + `<div class="s-btns one"><button type="button" class="sb vlc" data-url="${esc(m.url)}" onclick="playExternal(this)">${ICONS.play} ${play}</button></div>`;
-  return name + `<div class="s-btns"><button type="button" class="sb vlc" data-url="${esc(m.url)}" onclick="playExternal(this)">${ICONS.play} ${play}</button>${copy('Copy link')}</div>`;
+function compileBadges(json) {
+  const list = (json && Array.isArray(json.filters) ? json.filters : []).filter(f => f && f.isEnabled !== false && typeof f.pattern === 'string');
+  return list.map(f => ({ ...f, re: compilePattern(f.pattern) })).filter(f => f.re);
 }
-function serverRow(buttons) {
-  return `<div class="srv">${buttons}</div>`;
+const badgeSig = json => JSON.stringify(((json && json.filters) || []).map(f => [f.id, f.name, f.pattern, f.imageURL, f.borderColor, f.isEnabled]));
+let BADGES = compileBadges(FALLBACK_BADGES), badgesFetch = null, badgesNew = false;
+// fetches the live badges.json once per visit; resolves true (once) when it differs from the built-in copy, so the cards are redrawn
+function loadBadges() {
+  if (!badgesFetch) {
+    badgesFetch = fetch(BADGES_URL, { cache: 'no-cache', signal: AbortSignal.timeout(6000) })
+      .then(r => { if (!r.ok) throw 0; return r.json(); })
+      .then(j => {
+        const b = compileBadges(j);
+        if (!b.length) return;
+        badgesNew = badgeSig(j) !== badgeSig(FALLBACK_BADGES);
+        BADGES = b;
+      })
+      .catch(() => {});
+  }
+  return badgesFetch.then(() => { const r = badgesNew; badgesNew = false; return r; });
+}
+// "#AARRGGBB" -> css colour
+function argbColor(c, fallback) {
+  const m = /^#?([0-9a-f]{2})([0-9a-f]{6})$/i.exec(String(c || ''));
+  if (!m) return /^#[0-9a-f]{6}$/i.test(c || '') ? c : fallback;
+  return parseInt(m[1], 16) === 0 ? fallback : '#' + m[2];
+}
+// the picture comes from this site when there is a copy of it, else from the link written in badges.json
+function badgeSrc(b) {
+  const file = String(b.imageURL || '').split('?')[0].split('/').pop();
+  return /\.svg$/i.test(file) && BADGE_FILES.includes(file.replace(/\.svg$/i, '')) ? '/badges/' + file : b.imageURL;
+}
+// every text a stream gives us, as Nuvio matches its badge patterns against
+function streamText(s) {
+  const h = s.behaviorHints || {};
+  return [s.name, s.title, s.description, h.filename].filter(Boolean).join('\n');
+}
+function badgesFor(s) {
+  const text = streamText(s);
+  return BADGES.filter(b => { b.re.lastIndex = 0; return b.re.test(text); });
+}
+function sizeLabel(s) {
+  const h = s.behaviorHints || {};
+  let gb = null;
+  if (Number(h.videoSize) > 0) gb = Number(h.videoSize) / 1073741824;
+  else {
+    const m = /(\d+(?:[.,]\d+)?)\s*(TB|GB|MB)\b/i.exec(streamText(s));
+    if (m) { const v = parseFloat(m[1].replace(',', '.')); gb = /tb/i.test(m[2]) ? v * 1024 : /gb/i.test(m[2]) ? v : v / 1024; }
+  }
+  if (gb == null || !(gb > 0)) return '';
+  return 'SIZE ' + (gb >= 1 ? gb.toFixed(1) + ' GB' : Math.round(gb * 1024) + ' MB');
+}
+// title = the addon's "name"; text below = its "description" (or "title"). Nothing is shown twice.
+function cardParts(s) {
+  let title = String(s.name || '').split('\n').map(x => x.trim()).filter(Boolean).join(' ');
+  let body = String(s.description || s.title || '').trim();
+  if (!title) { const lines = body.split('\n'); title = lines.shift().trim() || 'Stream'; body = lines.join('\n').trim(); }
+  return { title, body };
+}
+const isDownloadOnlyStream = s => /(?<![a-z0-9])download[ ._-]*only(?![a-z0-9])|(?<![a-z0-9])10\s*-?\s*gbps(?![a-z0-9])/i.test(streamText(s));
+const isRedColor = c => { const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(c || ''); return !!m && parseInt(m[1], 16) > 190 && parseInt(m[2], 16) < 110 && parseInt(m[3], 16) < 110; };
+function badgeFallback(img) { // the picture could not load: try the link from badges.json, then a text pill in the same colours
+  if (img.dataset.u && !img.dataset.t && img.src !== img.dataset.u) { img.dataset.t = '1'; img.src = img.dataset.u; return; }
+  const sp = document.createElement('span');
+  sp.className = 'bt'; sp.style.borderColor = img.dataset.c; if (isRedColor(img.dataset.c)) sp.style.background = img.dataset.c; sp.textContent = img.dataset.n;
+  img.replaceWith(sp);
+}
+function badgeHtml(b) {
+  const col = argbColor(b.borderColor, '#cda24e');
+  // warning badges (THEATER REC., DOWNLOAD ONLY, DEAD TORRENT: red in badges.json) are drawn on a red background
+  return `<img${isRedColor(col) ? ` class="red" style="background:${col}"` : ''} draggable="false" src="${esc(badgeSrc(b))}" alt="${esc(b.name)}" title="${esc(b.name)}" data-n="${esc(b.name)}" data-u="${esc(b.imageURL || '')}" data-c="${esc(argbColor(b.borderColor, '#cda24e'))}" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="badgeFallback(this)">`;
 }
 function streamCard(st, n) {
-  const members = st._members || [st];
-  const rows = members.map((m, i) => { const lb = serverOf(m).label, dl = isDownloadOnly(lb); return serverRow(streamButtons(m, (members.length > 1 || dl) ? (lb || 'Server ' + (i + 1)) : '', dl)); }).join('');
-  return `<div class="s-card">
+  const { title, body } = cardParts(st);
+  const bs = badgesFor(st).map(badgeHtml).join('');
+  const size = sizeLabel(st);
+  return `<div class="sx" role="button" tabindex="0" data-n="${n}">
     <button class="ib" type="button" data-n="${n}" aria-label="Show details">${INFO_IC}</button>
-    ${releaseChips(st, false)}
-    <div class="s-file">${esc(shownName(st))}</div>
-    <div class="srv-list">${rows}</div>
+    <div class="sx-title">${esc(title)}</div>
+    ${body ? `<div class="sx-desc">${esc(body)}</div>` : ''}
+    ${(bs || size) ? `<div class="sx-badges">${bs}${size ? `<span class="sx-size">${esc(size)}</span>` : ''}</div>` : ''}
   </div>`;
 }
+// what a tap does
+function tapAction(st) {
+  if (st._tor) return { kind: 'copy', text: magnetFor(st), msg: 'Magnet link copied. This is a torrent link, so it cannot be streamed directly. Open it in a torrent app.' };
+  if (isDownloadOnlyStream(st)) return { kind: 'copy', text: st.url, msg: 'Link copied. This link is for downloading only, so it cannot be streamed directly. Paste it in your browser or a download manager.' };
+  const m = /^(https?):\/\/(.+)$/i.exec(st.url || '');
+  const p = currentPlayer();
+  if (!m || !p) return { kind: 'copy', text: st.url || '', msg: 'Link copied. Paste it in a video player (VLC or MPV) to play it.' };
+  return { kind: 'open', href: p.href(st.url, m[1].toLowerCase(), m[2]), player: p };
+}
+async function copyText(text) {
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch (_) {}
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+  document.body.appendChild(ta); ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (_) {}
+  ta.remove();
+  return ok;
+}
+document.addEventListener('click', e => {
+  const c = e.target.closest('.sx');
+  if (!c || e.target.closest('.ib')) return; // the "i" button opens the details instead
+  const st = cardItems[+c.dataset.n];
+  if (!st) return;
+  const a = tapAction(st);
+  if (a.kind === 'open') { launchApp(a.href, a.player.name, a.player.store); return; }
+  copyText(a.text).then(ok => { if (ok) showNotice(a.msg); else prompt('Copy this link:', a.text); });
+});
+document.addEventListener('keydown', e => { // the card is a div with role=button, so Enter / Space must press it
+  if ((e.key === 'Enter' || e.key === ' ') && e.target.classList && e.target.classList.contains('sx')) { e.preventDefault(); e.target.click(); }
+});
 
 /* ---------- the watchlist (kept in memory; the account is its only home) ---------- */
 function readSaved() { return WATCH.slice(); }
@@ -1866,13 +1933,28 @@ function mixedContentBlocked(url, proto = location.protocol) {
   return proto === 'https:' && /^http:\/\//i.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])([:/]|$)/i.test(url);
 }
 class AddonError extends Error {}
+// an addon saved before manifest ids were stored: ask its manifest once
+async function addonIdOf(a) {
+  if (a.id) return a.id;
+  try {
+    const r = await fetch(a.base + '/manifest.json' + (a.query || ''), { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+    const j = await r.json();
+    if (j && typeof j.id === 'string' && j.id) { a.id = j.id.slice(0, 200); return a.id; }
+  } catch (_) {}
+  return '';
+}
+let addingAddon = false; // the Enter key could start a second check while the first one is still running
 async function addAddon() {
+  if (addingAddon) return;
   if (!addonInput.value.trim()) { setStatus('Paste an addon URL first.', 'err'); return; }
   const p = parseAddonUrl(addonInput.value);
   if (!p) { setStatus('Enter a valid http(s):// or stremio:// URL.', 'err'); return; }
-  if (ADDONS.some(a => a.base === p.base && (a.query || '') === p.query)) { setStatus('This addon is already added.', 'err'); return; }
+  const key = addonKey(p.base, p.query);
+  const known = () => ADDONS.find(a => addonKey(a.base, a.query) === key);
+  if (known()) { setStatus('This addon is already added.', 'err'); return; }
   if (mixedContentBlocked(p.base)) { setStatus('This page runs on https, so the browser blocks http:// addon URLs. Use the https:// version of the addon URL.', 'err'); return; }
   setStatus('Checking addon...');
+  addingAddon = true;
   addonAddBtn.disabled = true;
   try {
     const r = await fetch(p.base + '/manifest.json' + p.query, { cache: 'no-store', signal: AbortSignal.timeout(10000) });
@@ -1885,8 +1967,18 @@ async function addAddon() {
     const idPrefixes = (res && res.idPrefixes) || m.idPrefixes;
     if (Array.isArray(types) && !types.some(x => x === 'movie' || x === 'series')) throw new AddonError('This addon does not support movies or series.');
     const name = String(m.name || hostOf(p.base)).slice(0, 60);
+    const mid = typeof m.id === 'string' ? m.id.slice(0, 200) : '';
+    // the same addon can be reached by different URLs (e.g. with and without a config part): same server + same manifest id = same addon
+    const sameHost = ADDONS.filter(a => hostKey(a.base) === hostKey(p.base));
+    if (mid && sameHost.length) {
+      const ids = await Promise.all(sameHost.map(addonIdOf));
+      if (ids.some(x => x)) saveAddons(); // ids learned for older saved addons
+      const twin = sameHost.find((a, k) => ids[k] === mid);
+      if (twin) throw new AddonError(`This addon is already added as "${twin.name}". Remove it first if you want to add it with a different link.`);
+    }
+    if (known()) throw new AddonError('This addon is already added.'); // it was added while we were checking
     clearDeleted('a|' + p.base + p.query);
-    ADDONS.push({ name, base: p.base, query: p.query, types: Array.isArray(types) ? types : null, idPrefixes: Array.isArray(idPrefixes) ? idPrefixes : null, addedAt: Date.now() });
+    ADDONS.push({ name, base: p.base, query: p.query, id: mid || undefined, types: Array.isArray(types) ? types : null, idPrefixes: Array.isArray(idPrefixes) ? idPrefixes : null, addedAt: Date.now() });
     saveAddons();
     renderAddonList();
     addonInput.value = '';
@@ -1897,7 +1989,7 @@ async function addAddon() {
       : e && e.name === 'TimeoutError' ? 'The addon took too long to respond.'
       : e instanceof TypeError ? 'Could not reach the addon. Check your connection, or the server may block requests from browsers (CORS).'
       : 'Something went wrong while checking the addon.', 'err');
-  } finally { addonAddBtn.disabled = false; }
+  } finally { addingAddon = false; addonAddBtn.disabled = false; }
 }
 addonAddBtn.addEventListener('click', addAddon);
 addonInput.addEventListener('keydown', e => { if (e.key === 'Enter') addAddon(); });
@@ -1922,7 +2014,7 @@ function syncPlayerSelect() {
   const cur = currentPlayer();
   playerSelect.innerHTML = PLAYERS.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
   playerSelect.value = cur.id;
-  playerHint.textContent = `Used by the Play button on stream cards. ${cur.name} must be installed on this device. Saved in your account, for this kind of device.`;
+  playerHint.textContent = `Opens when you tap a stream card. ${cur.name} must be installed on this device. Saved in your account, for this kind of device.`;
 }
 playerSelect.addEventListener('change', () => {
   PLAYER_PREF[PLATFORM] = playerSelect.value;
@@ -2013,16 +2105,18 @@ function mergeData(L, C) {
     const prev = wl.get(k);
     if (!prev || wTime(x) > wTime(prev)) wl.set(k, x);
   });
-  const ad = new Map();
+  const ad = new Map(), adRaw = new Set();
   [...(Array.isArray(C.addons) ? C.addons.map(sanitizeAddon) : []), ...L.addons].forEach(x => {
     if (!x) return;
     const k = 'a|' + x.base + (x.query || '');
     if (del[k] && (x.addedAt || 0) <= del[k]) return;
-    const prev = ad.get(k);
-    if (!prev || (x.addedAt || 0) > (prev.addedAt || 0)) ad.set(k, x);
+    const ak = addonKey(x.base, x.query); // the same addon written two ways is one addon
+    const prev = ad.get(ak);
+    if (!prev || (x.addedAt || 0) > (prev.addedAt || 0)) ad.set(ak, { ...x, id: x.id || (prev && prev.id) || undefined });
+    adRaw.add(k);
   });
   const keep = {}, cutoff = Date.now() - 90 * 864e5;
-  Object.entries(del).forEach(([k, t]) => { if (t > cutoff && !wl.has(k) && !ad.has(k)) keep[k] = t; });
+  Object.entries(del).forEach(([k, t]) => { if (t > cutoff && !wl.has(k) && !adRaw.has(k)) keep[k] = t; });
   const cs = C.settings && typeof C.settings === 'object' ? C.settings : {};
   const cloudNewer = (+C.settingsAt || 0) > L.settingsAt;
   const cp = cleanPlayers(cs.player);
@@ -2327,7 +2421,7 @@ function sanitizeAddon(a) {
   if (!p) return null;
   const arr = v => Array.isArray(v) ? v.filter(x => typeof x === 'string').slice(0, 20) : null;
   const name = (typeof a.name === 'string' && a.name.trim()) ? a.name.trim() : hostOf(p.base);
-  return { name: name.slice(0, 60), base: p.base, query: p.query, types: arr(a.types), idPrefixes: arr(a.idPrefixes), addedAt: Number.isFinite(+a.addedAt) ? +a.addedAt : 0 };
+  return { name: name.slice(0, 60), base: p.base, query: p.query, id: (typeof a.id === 'string' && a.id) ? a.id.slice(0, 200) : undefined, types: arr(a.types), idPrefixes: arr(a.idPrefixes), addedAt: Number.isFinite(+a.addedAt) ? +a.addedAt : 0 };
 }
 function normWatchItem(x) {
   const str = v => (typeof v === 'string' || typeof v === 'number') ? String(v).slice(0, 500) : '';
@@ -2346,13 +2440,13 @@ dbFile.addEventListener('change', async () => {
     if (!Array.isArray(wl) && !Array.isArray(ad)) throw new Error('bad format');
     let addedA = 0, addedW = 0, dup = 0, bad = 0;
     SYNC_APPLYING = true; // one sync after the import, not one per step
-    const haveA = new Set(ADDONS.map(a => a.base + (a.query || '')));
+    const haveA = new Set(ADDONS.map(a => addonKey(a.base, a.query)));
     (Array.isArray(ad) ? ad : []).forEach(x => {
       const a = sanitizeAddon(x);
       if (!a) { bad++; return; }
-      const k = a.base + a.query;
-      if (haveA.has(k)) { dup++; return; }
-      haveA.add(k);
+      const k = a.base + a.query, ak = addonKey(a.base, a.query);
+      if (haveA.has(ak)) { dup++; return; }
+      haveA.add(ak);
       a.addedAt = Date.now();
       clearDeleted('a|' + k);
       ADDONS.push(a);
