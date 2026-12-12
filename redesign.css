@@ -272,7 +272,7 @@ html{touch-action:pan-x pan-y}
 .set-actions.acc-pic-actions{margin-top:8px}
 
 /* ---------- v20: red shining outline for theatre recordings and 0-seeder torrents; addons that are still loading ---------- */
-.s-card.bad{--edge:255,23,68;box-shadow:0 0 16px rgba(255,23,68,.16)}
+.s-card.bad{--edge:255,23,68}
 .qtabs button.ld{opacity:.55;animation:ldpulse 1.1s ease-in-out infinite}
 @keyframes ldpulse{50%{opacity:.25}}
 .s-note.ldn{display:flex;align-items:center;gap:8px}
