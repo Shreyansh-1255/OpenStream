@@ -144,45 +144,48 @@ async function initStreamsView(type, id, name) {
   }
   const active = ADDONS.filter(a => addonSupports(a, type, id));
   if (!active.length) { list.innerHTML = '<div class="state-msg">None of your addons support this title.</div>'; return; }
-  const results = await Promise.allSettled(active.map(a => fetchAddonStreams(a, type, id)));
-  if (token !== streamsToken) return; // user navigated away
-  const failed = active.filter((a, i) => results[i].status === 'rejected').map(a => a.name);
-  const all = [], torrents = [];
-  let skipped = 0, hiddenTorrents = 0;
-  results.forEach(r => (r.status === 'fulfilled' ? r.value : []).forEach(s => {
-    const yt = (!s.url && s.ytId) ? 'https://www.youtube.com/watch?v=' + encodeURIComponent(s.ytId) : '';
-    if (s.url && /^https?:\/\//i.test(s.url)) all.push(s);
-    else if (yt) all.push({ ...s, url: yt });
-    else if (isInfoHash(s.infoHash)) { if (!ONLY_PLAYABLE) torrents.push(s); else hiddenTorrents++; }
-    else skipped++;
-  }));
+  const names = [...new Set(active.map(a => a.name))]; // one tab per addon
+  const settled = new Array(active.length).fill(null); // each addon's answer, filled in as it arrives (null = still loading)
+  let pending = active.length;
+  let failed = [], all = [], groups = [], tors = [], total = 0, skipped = 0, hiddenTorrents = 0, hiddenDl = 0;
   // Quality order: 4K -> 1080p -> 720p -> unknown -> 480p and below
   const qRank = x => qOrder(qualityOf(x));
-  const seenU = new Set();
-  const streams = all.filter(x => leftMs(x.url) > 0 && !seenU.has(x.url) && seenU.add(x.url)).sort((a, b) => qRank(a) - qRank(b));
-  const seenH = new Set();
-  const tors = torrents
-    .filter(x => { const h = x.infoHash.trim().toLowerCase(); return !seenH.has(h) && seenH.add(h); })
-    .sort((a, b) => qRank(a) - qRank(b) || torrentSeeds(b) - torrentSeeds(a));
-  const groups = [], byKey = new Map();
-  streams.forEach(s => {
-    const k = mirrorKey(s);
-    if (k && byKey.has(k)) { byKey.get(k)._members.push(s); return; }
-    s._members = [s];
-    groups.push(s);
-    if (k) byKey.set(k, s);
-  });
-  // "Show only playable links": drop download-only servers (10Gbps); a card with none left disappears
-  let hiddenDl = 0;
-  if (ONLY_PLAYABLE) {
-    for (let i = groups.length - 1; i >= 0; i--) {
-      const ms = groups[i]._members.filter(m => !isDownloadOnly(serverOf(m).label));
-      if (!ms.length) { hiddenDl++; groups.splice(i, 1); }
-      else if (ms.length !== groups[i]._members.length) groups[i] = { ...ms[0], _members: ms };
+  // builds the lists from every answer received so far (runs again each time another addon answers)
+  const compute = () => {
+    failed = active.filter((a, i) => settled[i] && settled[i].status === 'rejected').map(a => a.name);
+    all = []; const torrents = [];
+    skipped = 0; hiddenTorrents = 0; hiddenDl = 0;
+    settled.forEach(r => (r && r.status === 'fulfilled' ? r.value : []).forEach(s => {
+      const yt = (!s.url && s.ytId) ? 'https://www.youtube.com/watch?v=' + encodeURIComponent(s.ytId) : '';
+      if (s.url && /^https?:\/\//i.test(s.url)) all.push(s);
+      else if (yt) all.push({ ...s, url: yt });
+      else if (isInfoHash(s.infoHash)) { if (!ONLY_PLAYABLE) torrents.push(s); else hiddenTorrents++; }
+      else skipped++;
+    }));
+    const seenU = new Set();
+    const streams = all.filter(x => leftMs(x.url) > 0 && !seenU.has(x.url) && seenU.add(x.url)).sort((a, b) => qRank(a) - qRank(b));
+    const seenH = new Set();
+    tors = torrents
+      .filter(x => { const h = x.infoHash.trim().toLowerCase(); return !seenH.has(h) && seenH.add(h); })
+      .sort((a, b) => qRank(a) - qRank(b) || torrentSeeds(b) - torrentSeeds(a));
+    groups = []; const byKey = new Map();
+    streams.forEach(s => {
+      const k = mirrorKey(s);
+      if (k && byKey.has(k)) { byKey.get(k)._members.push(s); return; }
+      s._members = [s];
+      groups.push(s);
+      if (k) byKey.set(k, s);
+    });
+    // "Show only playable links": drop download-only servers (10Gbps); a card with none left disappears
+    if (ONLY_PLAYABLE) {
+      for (let i = groups.length - 1; i >= 0; i--) {
+        const ms = groups[i]._members.filter(m => !isDownloadOnly(serverOf(m).label));
+        if (!ms.length) { hiddenDl++; groups.splice(i, 1); }
+        else if (ms.length !== groups[i]._members.length) groups[i] = { ...ms[0], _members: ms };
+      }
     }
-  }
-  const total = groups.length + tors.length;
-  const names = [...new Set(active.map(a => a.name))]; // one tab per addon
+    total = groups.length + tors.length;
+  };
   const paint = () => {
     // how many cards each addon has for this title
     const counts = {};
@@ -190,8 +193,9 @@ async function initStreamsView(type, id, name) {
     groups.forEach(g => new Set(g._members.map(m => m._addon)).forEach(n => { if (n in counts) counts[n]++; }));
     tors.forEach(x => { if (x._addon in counts) counts[x._addon]++; });
     const sel = (addonFilter && counts[addonFilter] > 0) ? addonFilter : ''; // chosen addon has nothing for this title: show everything
-    aTabsEl.innerHTML = [''].concat(names).map(n => `<button type="button" data-a="${esc(n)}" class="${n === sel ? 'on' : ''}"${n && !counts[n] ? ' disabled' : ''}>${n ? esc(n) : 'All'}</button>`).join('');
-    aTabsEl.style.display = total && names.length > 1 ? '' : 'none';
+    const waiting = n => active.some((a, i) => a.name === n && !settled[i]); // this addon has not answered yet
+    aTabsEl.innerHTML = [''].concat(names).map(n => `<button type="button" data-a="${esc(n)}" class="${(n === sel ? 'on' : '') + (n && waiting(n) && !counts[n] ? ' ld' : '')}"${n && !counts[n] ? ' disabled' : ''}>${n ? esc(n) : 'All'}</button>`).join('');
+    aTabsEl.style.display = (total || pending) && names.length > 1 ? '' : 'none';
     const onTab = aTabsEl.querySelector('.on'); // keep the selected addon in view
     if (onTab) aTabsEl.scrollLeft = onTab.offsetLeft - (aTabsEl.clientWidth - onTab.offsetWidth) / 2;
     // with an addon selected, each card keeps only that addon's download buttons
@@ -202,19 +206,32 @@ async function initStreamsView(type, id, name) {
     const t = !sel ? tors : tors.filter(x => x._addon === sel);
     cardItems = g.concat(t);
     let html = g.map((s, n) => streamCard(s, n)).join('');
-    if (!total) {
+    if (!total && pending) {
+      html = '<div class="state-msg">Loading streams...</div>';
+    } else if (!total) {
       const msg = failed.length === active.length ? 'None of your addons responded. Check your connection or the addon URLs.'
         : all.length ? 'The addons returned expired links. Try again in a bit.'
         : (hiddenTorrents || hiddenDl) ? 'No playable links found. Turn off "Show only playable links" in Settings to see more.' : 'No streams found.';
       html = `<div class="state-msg">${msg}</div>`;
-    } else if (!g.length) {
+    } else if (!g.length && !pending) {
       html = '<div class="s-note">No direct streams' + (sel ? ' from ' + esc(sel) : '') + '.</div>';
     }
     if (t.length) html += `<div class="s-sec">Magnet links <span>${t.length}</span></div>` + t.map((s, n) => torrentCard(s, g.length + n)).join('');
     if (hiddenTorrents) html += `<div class="s-note">${hiddenTorrents} magnet link${hiddenTorrents > 1 ? 's' : ''} hidden. <a href="#" onclick="openSettings();return false;" style="color:var(--gold);text-decoration:underline;">Enable in Settings</a></div>`;
     if (skipped) html += `<div class="s-note">${skipped} stream${skipped > 1 ? 's' : ''} skipped (unsupported format).</div>`;
-    if (failed.length && failed.length < active.length) html += `<div class="s-note err">Could not load from: ${esc(failed.join(', '))}</div>`;
+    if (failed.length && failed.length < active.length && !pending) html += `<div class="s-note err">Could not load from: ${esc(failed.join(', '))}</div>`;
+    if (pending && total) html += `<div class="s-note ldn"><i></i>Still loading: ${esc(active.filter((a, i) => !settled[i]).map(a => a.name).join(', '))}</div>`;
+    // keep the card you are looking at in the same place while more cards are added above it
+    let anchor = null;
+    if (window.scrollY > 40) {
+      const c = [...list.querySelectorAll('.s-card[data-k]')].find(el => el.getBoundingClientRect().bottom > 70);
+      if (c) anchor = { k: c.dataset.k, top: c.getBoundingClientRect().top };
+    }
     list.innerHTML = html;
+    if (anchor) {
+      const c = [...list.querySelectorAll('.s-card[data-k]')].find(el => el.dataset.k === anchor.k);
+      if (c) window.scrollBy(0, c.getBoundingClientRect().top - anchor.top);
+    }
   };
   aTabsEl.addEventListener('click', e => {
     const b = e.target.closest('button[data-a]');
@@ -223,7 +240,18 @@ async function initStreamsView(type, id, name) {
     try { sessionStorage.setItem('openstream_afilter', addonFilter); } catch (_) {}
     paint();
   });
-  paint();
+  // every addon is asked at the same time; each one's streams appear the moment that addon answers
+  let timer = 0;
+  const refresh = () => { clearTimeout(timer); timer = 0; if (token !== streamsToken) return; compute(); paint(); };
+  active.forEach((a, i) => {
+    fetchAddonStreams(a, type, id)
+      .then(v => ({ status: 'fulfilled', value: v }), () => ({ status: 'rejected', value: [] }))
+      .then(r => {
+        if (token !== streamsToken) return; // user navigated away
+        settled[i] = r; pending--;
+        if (!pending) refresh(); else if (!timer) timer = setTimeout(refresh, 120); // answers that arrive together are drawn together
+      });
+  });
 }
 
 /* ======================================================================
@@ -570,6 +598,18 @@ function printOfStream(st, q) {
 }
 function streamFileLine(s) { return fileNameOf(s); }
 function isInfoHash(h) { return typeof h === 'string' && /^(?:[a-fA-F0-9]{40}|[A-Za-z2-7]{32})$/.test(h.trim()); }
+// Theatre recordings (CAM, HDCAM, Telesync, Telecine, Pre-DVD, DVD screener) and torrents with 0 seeders get a red outline
+const THEATRE_RE = /(?<![a-z0-9])((hd|hq)[ .-]?cam([ .-]?rip)?|cam[ .-]?rip|cam|hd[ .-]?ts|tele[ .-]?sync|hd[ .-]?tc|tele[ .-]?cine|pre[ .-]?dvd|pdvd|dvd[ .-]?scr)(?![a-z0-9])/i;
+const DEAD_RE = /dead[ ._-]*torrent|(?:\u{1F464}|seeders?|seeds?)[ :=]*0(?![0-9.,])/iu;
+function isTheatreRec(st) {
+  const h = st.behaviorHints || {};
+  if (THEATRE_RE.test([st.name, st.title, st.description, h.filename].filter(Boolean).join('\n'))) return true;
+  const pr = printOfStream(st, qualityOf(st));
+  return !!pr && ['camrip', 'hdcam', 'ts', 'tc'].includes(pr.type);
+}
+const isDeadTorrent = st => !!st._tor && DEAD_RE.test(st.description || st.title || '');
+const isBadStream = st => isTheatreRec(st) || isDeadTorrent(st);
+const cardKey = st => esc(st.url || st.infoHash || '');
 function torrentSeeds(s) { return +((s.description || s.title || '').match(/\u{1F464}\s*(\d+)/u) || [])[1] || 0; }
 function magnetFor(s) {
   const text = s.description || s.title || '';
@@ -585,7 +625,7 @@ function torrentCard(st, n) {
   const src = ((text.match(/\u2699\uFE0F?\s*([^\n]+)/) || [])[1] || '').trim();
   st._tor = true;
   st._src = src || 'Magnet';
-  return `<div class="s-card tor">
+  return `<div class="s-card tor${isBadStream(st) ? ' bad' : ''}" data-k="${cardKey(st)}">
     <button class="ib" type="button" data-n="${n}" aria-label="Show details">${INFO_IC}</button>
     ${releaseChips(st, false)}
     <div class="s-file">${esc(shownName(st))}</div>
@@ -698,7 +738,7 @@ function serverRow(buttons) {
 function streamCard(st, n) {
   const members = st._members || [st];
   const rows = members.map((m, i) => { const lb = serverOf(m).label, dl = isDownloadOnly(lb); return serverRow(streamButtons(m, (members.length > 1 || dl) ? (lb || 'Server ' + (i + 1)) : '', dl)); }).join('');
-  return `<div class="s-card">
+  return `<div class="s-card${isBadStream(st) ? ' bad' : ''}" data-k="${cardKey(st)}">
     <button class="ib" type="button" data-n="${n}" aria-label="Show details">${INFO_IC}</button>
     ${releaseChips(st, false)}
     <div class="s-file">${esc(shownName(st))}</div>
