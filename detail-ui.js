@@ -18,12 +18,25 @@
   function urlSafe(u) { return /^https?:\/\//i.test(u || '') ? String(u).replace(/[\\'"()\s]/g, function (c) { return '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'); }) : ''; }
 
   /* ---------------- the six facts ---------------- */
+  var STATUS = { 'returning series': 'Ongoing', 'in production': 'In production', 'canceled': 'Canceled', 'cancelled': 'Canceled', 'ended': 'Ended', 'released': 'Released', 'planned': 'Planned', 'pilot': 'Pilot', 'post production': 'Post production', 'rumored': 'Rumored' };
+  function statusLabel(v) { var t = String(v || '').trim(); return STATUS[t.toLowerCase()] || t; }
+  function minutesOf(v) { // "1h" -> 60, "52min" -> 52, "1h 5m" -> 65
+    var t = String(v == null ? '' : v).trim(), hm = t.match(/^(\d+)\s*h\w*\s*(?:(\d+)\s*m\w*)?$/i), mm = t.match(/^(\d+)\s*(?:min\w*|m)?$/i);
+    return hm ? (+hm[1]) * 60 + (+hm[2] || 0) : mm ? +mm[1] : 0;
+  }
+  function showRuntime(meta) { // a series has no runtime of its own: the usual length of its episodes (the median)
+    if (meta.runtime) return fmtRuntime(meta.runtime);
+    var mins = (Array.isArray(meta.videos) ? meta.videos : []).map(function (v) { return minutesOf(v.runtime); }).filter(function (n) { return n > 0; }).sort(function (a, b) { return a - b; });
+    if (!mins.length) return '';
+    var mid = Math.floor(mins.length / 2);
+    return fmtRuntime(String(mins.length % 2 ? mins[mid] : Math.round((mins[mid - 1] + mins[mid]) / 2)));
+  }
   function detailRows(meta, type) {
-    var ex = meta.app_extras || {}, eps = Array.isArray(meta.videos) ? meta.videos : [];
-    var release = type === 'series' ? (meta.releaseInfo || '') : (fmtDate(meta.released) || meta.releaseInfo || '');
-    var runtime = fmtRuntime(meta.runtime || (eps.filter(function (v) { return v.runtime; })[0] || {}).runtime);
+    var ex = meta.app_extras || {};
+    var release = type === 'series' ? String(meta.releaseInfo || '').replace(/(\d)\s*-\s*(\d|$)/, '$1\u2013$2') : (fmtDate(meta.released) || meta.releaseInfo || '');
+    var runtime = showRuntime(meta);
     return [
-      ['Status', meta.status || ''],
+      ['Status', statusLabel(meta.status)],
       ['Release date', release],
       ['Runtime', runtime],
       ['Certification', meta.ageRating || ex.certification || ex.certificationLocal || ''],
@@ -41,14 +54,14 @@
   /* ---------------- episodes: season tabs + 16:9 cards ---------------- */
   var DX = { by: {}, meta: null, ref: '' };
   function cardHtml(ep, n) {
-    var img = urlSafe(ep.thumbnail), date = fmtDate(ep.released || ep.firstAired), soon = date && isUpcoming(ep.released || ep.firstAired);
+    var img = urlSafe(ep.thumbnail), date = fmtDate(ep.released || ep.firstAired), soon = date ? isUpcoming(ep.released || ep.firstAired) : ep.available === false;
     var rt = fmtRuntime(ep.runtime), title = ep.title || ep.name || ('Episode ' + ep.episode), desc = ep.overview || ep.description || '';
     return '<button type="button" class="dx-ep' + (img ? '' : ' dx-noimg') + '"' + (img ? ' style="background-image:url(\'' + img + '\')"' : '') +
       ' data-season="' + n + '" data-episode="' + esc(ep.episode == null ? '' : ep.episode) + '" aria-label="' + esc('S' + n + ' E' + ep.episode + ' ' + title) + '">' +
       '<span class="dx-ep-in"><span class="dx-chip">S' + n + ' E' + esc(ep.episode) + '</span>' +
       '<span class="dx-ep-t">' + esc(title) + '</span>' +
       '<span class="dx-ep-d">' + esc(desc) + '</span>' +
-      '<span class="dx-ep-m"><span>' + esc(rt) + '</span><span>' + esc(date) + (soon ? ' <span class="dx-soon">(Upcoming)</span>' : '') + '</span></span></span></button>';
+      '<span class="dx-ep-m"><span>' + esc(rt) + '</span><span>' + esc(date) + (soon ? (date ? ' ' : '') + '<span class="dx-soon">' + (date ? '(Upcoming)' : 'Upcoming') + '</span>' : '') + '</span></span></span></button>';
   }
   function cardsFor(n) { return (DX.by[n] || []).map(function (ep) { return cardHtml(ep, n); }).join(''); }
 
@@ -107,6 +120,17 @@
     window.addEventListener('resize', fit);
   }
 
+  /* ---------------- people row: a series creator is a "Creator", not a "Director" ---------------- */
+  if (typeof castPeople === 'function') {
+    var originalCastPeople = castPeople;
+    castPeople = function (meta) {
+      var people = originalCastPeople(meta), roles = {};
+      ((meta.app_extras && meta.app_extras.directors) || []).forEach(function (d) { if (d && d.name && d.character) roles[String(d.name).toLowerCase()] = d.character; });
+      people.forEach(function (p) { var r = roles[String(p.name).toLowerCase()]; if (r && p.role === 'Director') p.role = r; });
+      return people;
+    };
+  }
+
   /* ---------------- wrap renderTitle ---------------- */
   var originalRenderTitle = renderTitle;
   renderTitle = function (meta) {
@@ -153,5 +177,5 @@
   new MutationObserver(function () { clearTimeout(scanT); scanT = setTimeout(scan, 60); }).observe(document.body, { childList: true, subtree: true });
   scan();
 
-  window.__dx = { detailRows: detailRows, enableDragWheel: enableDragWheel }; // for testing
+  window.__dx = { detailRows: detailRows, enableDragWheel: enableDragWheel, showRuntime: showRuntime }; // for testing
 })();
